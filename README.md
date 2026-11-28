@@ -39,10 +39,10 @@ Leave the VM's virtual NIC on NAT. Do not pass the laptop's internal Wi-Fi card 
 
 ## Run it
 
-Install Docker Engine and the Compose plugin on the VM, copy this directory onto the VM, then:
+Clone this repository on the VM. `init.sh` installs the USB adapter modules and Docker, connects NordVPN, and starts the gateway. NordVPN on the VM stays up only while the BitLaunch VPS is created or updated. The gateway disconnects it before phones use the tunnel. The first run creates `.env` and stops so the secrets can be filled in. Run it again after that.
 
 ```bash
-cp .env.example .env
+sudo ./init.sh
 ```
 
 Set `BITLAUNCH_TOKEN`, `BITLAUNCH_REGION`, `WIFI_PASSWORD`, and `NORDVPN_TOKEN`. `BITLAUNCH_HOST_ID=4` is BitLaunch's own host. Use `0`, `1`, or `2` for DigitalOcean, Vultr, or Linode.
@@ -53,14 +53,11 @@ The VPS exit is separate from the VM. `VPS_NEED_TUNNEL=false` means the VPS conn
 
 Connect the VM to NordVPN before the gateway starts. The script installs the CLI from `third_party/nordvpn_6.1.1_amd64.deb` when it is missing, logs in with the token, and retries until the status is Connected. It starts on NordWhisper. After every 10 failed attempts it switches protocol, in order: NordWhisper, OpenVPN TCP, OpenVPN UDP, then back to NordWhisper. The VPS NordVPN exit uses that same rotation. The package is part of this project, so the VM does not download the NordVPN installer.
 
-```bash
-sudo ./scripts/nordvpn-connect.sh
-docker compose up --build
-```
+`sudo ./init.sh` runs that NordVPN connect, then `docker compose up --build`.
 
 On first boot the VPS applies the exit chosen above, then opens the tunnel. A later start updates an existing VPS over SSH.
 
-A phone joins the Wi-Fi. The VM sends that traffic through the Reality tunnel, and the packets of that tunnel leave the VM inside the NordVPN connection that succeeded. The VPS accepts them on its public address. From there the phone's traffic goes out through Oxylabs, through the VPS NordVPN connection, or straight from the VPS address, following the env choice.
+A phone joins the Wi-Fi. The VM sends that traffic through the Reality tunnel over its normal NAT uplink. The VPS accepts them on its public address. From there the phone's traffic goes out through Oxylabs, through the VPS NordVPN connection, or straight from the VPS address, following the env choice.
 
 When the VPS itself uses NordVPN, it keeps a separate route for packets from its public address. SSH and the tunnel port stay on that address, while connections the VPS opens itself follow the NordVPN default route. Reverse-path filtering is set to loose, because a strict check drops packets that arrive on the public interface once the default route has moved to NordLynx. Ports 22 and 443 are allowlisted so the NordVPN firewall does not close them. The phone subnet `10.200.0.0/24` is allowlisted on the VM, and LAN discovery is on, so the access point still works.
 

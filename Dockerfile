@@ -14,6 +14,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         wireless-regdb \
         openssh-client \
         procps \
+        util-linux \
     && rm -rf /var/lib/apt/lists/*
 
 ARG SING_BOX_VERSION=1.12.25

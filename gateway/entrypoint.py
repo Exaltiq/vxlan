@@ -1207,6 +1207,60 @@ def supervise(interface, client_config, hostapd_config, dnsmasq_config, summary)
         time.sleep(2)
 
 
+def host_cmd(args, timeout=120):
+    return run(["nsenter", "-t", "1", "-m", "--", *args], check=False, timeout=timeout)
+
+
+def vm_nordvpn_connected():
+    completed = host_cmd(["nordvpn", "status"], timeout=30)
+    text = f"{completed.stdout or ''}\n{completed.stderr or ''}"
+    if completed.returncode != 0 and "nordvpn" in text.lower() and "not found" in text.lower():
+        fail("nordvpn is not installed on the VM. Run sudo ./init.sh so it can install the bundled package.")
+    return "Status: Connected" in text
+
+
+def connect_vm_nordvpn(settings):
+    if vm_nordvpn_connected():
+        say("VM NordVPN is already connected for BitLaunch setup.")
+        return
+    say("Connecting the VM to NordVPN. It is only used while the VPS is created or updated.")
+    target = settings["nord_target"]
+    protocols = ("nordwhisper", "openvpn_tcp", "openvpn_udp")
+    attempt = 0
+    protocol = protocols[0]
+    while True:
+        attempt += 1
+        if attempt % 10 == 1:
+            protocol = protocols[((attempt - 1) // 10) % 3]
+            say(f"Switching VM NordVPN protocol to {protocol}.")
+            host_cmd(["nordvpn", "disconnect"], timeout=60)
+            host_cmd(["nordvpn", "set", "protocol", protocol], timeout=60)
+        if target:
+            say(f"Attempt {attempt}: nordvpn connect {target} ({protocol})")
+            host_cmd(["nordvpn", "connect", target], timeout=180)
+        else:
+            say(f"Attempt {attempt}: nordvpn connect ({protocol})")
+            host_cmd(["nordvpn", "connect"], timeout=180)
+        if vm_nordvpn_connected():
+            say(f"VM NordVPN is connected on {protocol}.")
+            return
+        say("VM NordVPN is not connected yet. Retrying in 10 seconds.")
+        time.sleep(10)
+
+
+def disconnect_vm_nordvpn():
+    say("BitLaunch setup is finished. Disconnecting NordVPN on the VM.")
+    host_cmd(["nordvpn", "set", "autoconnect", "off"], timeout=60)
+    host_cmd(["nordvpn", "disconnect"], timeout=90)
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        if not vm_nordvpn_connected():
+            say("VM NordVPN is disconnected. The phone tunnel uses the normal uplink.")
+            return
+        time.sleep(2)
+    fail("NordVPN on the VM is still connected after BitLaunch setup.")
+
+
 def main():
     if hasattr(os, "geteuid") and os.geteuid() != 0:
         fail("Run this container as root so it can configure the adapter and routing.")
@@ -1218,7 +1272,15 @@ def main():
     say(f"USB access point interface: {interface}")
     run(["rfkill", "unblock", "all"], check=False)
     state = ensure_identity(load_state(), settings["sni"])
-    address = ensure_server(settings, state)
+    connect_vm_nordvpn(settings)
+    try:
+        address = ensure_server(settings, state)
+    except BaseException:
+        say("BitLaunch setup stopped. Disconnecting NordVPN on the VM.")
+        host_cmd(["nordvpn", "set", "autoconnect", "off"], timeout=60)
+        host_cmd(["nordvpn", "disconnect"], timeout=90)
+        raise
+    disconnect_vm_nordvpn()
     client = reality_client_config(state, settings["sni"], address)
     client_path = RUN_DIR / "client.json"
     client_path.write_text(json.dumps(client, indent=2) + "\n")
@@ -1243,7 +1305,7 @@ def main():
                 "oxylabs": "A phone that joins this Wi-Fi reaches the internet from the VPS Oxylabs exit.",
                 "direct": "A phone that joins this Wi-Fi reaches the internet from the VPS address.",
             }[settings["vps_exit"]],
-            "The tunnel to the VPS is carried on the VM NordVPN uplink.",
+            "The VM disconnected from NordVPN after the VPS was ready. The phone tunnel uses the normal uplink.",
             "",
         ]
     )
