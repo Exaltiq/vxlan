@@ -514,7 +514,6 @@ else
   echo "Logging in to NordVPN."
   nordvpn login --token "$NORD_TOKEN"
 fi
-nordvpn set protocol NordLynx >/dev/null 2>&1 || nordvpn set technology NordLynx >/dev/null 2>&1 || true
 nordvpn set killswitch off >/dev/null 2>&1 || true
 nordvpn allowlist add port 22 >/dev/null 2>&1 || true
 nordvpn allowlist add port 443 >/dev/null 2>&1 || true
@@ -580,14 +579,27 @@ systemctl daemon-reload
 systemctl enable gateway-uplink.service
 
 echo "Connecting the VPS to NordVPN. This retries until it is up."
+echo "After every 10 failures the protocol changes: NordWhisper, OpenVPN TCP, OpenVPN UDP."
 attempt=0
+protocol=nordwhisper
 while true; do
   attempt=$((attempt + 1))
+  if [ $((attempt % 10)) -eq 1 ]; then
+    slot=$(( (attempt - 1) / 10 % 3 ))
+    case "$slot" in
+      0) protocol=nordwhisper ;;
+      1) protocol=openvpn_tcp ;;
+      2) protocol=openvpn_udp ;;
+    esac
+    echo "Switching protocol to $protocol."
+    nordvpn disconnect >/dev/null 2>&1 || true
+    nordvpn set protocol "$protocol" || echo "Could not set protocol $protocol."
+  fi
   if [ -n "$NORD_TARGET" ]; then
-    echo "Attempt $attempt: nordvpn connect $NORD_TARGET"
+    echo "Attempt $attempt: nordvpn connect $NORD_TARGET ($protocol)"
     nordvpn connect "$NORD_TARGET" || true
   else
-    echo "Attempt $attempt: nordvpn connect"
+    echo "Attempt $attempt: nordvpn connect ($protocol)"
     nordvpn connect || true
   fi
   if nordvpn status 2>/dev/null | grep -q "Status: Connected"; then
