@@ -1,0 +1,1254 @@
+#!/usr/bin/env python3
+"""Phone Wi-Fi gateway. Client traffic leaves through a BitLaunch VPS, then NordVPN."""
+
+import hashlib
+import json
+import os
+import secrets
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+STATE_DIR = Path("/var/lib/gateway")
+RUN_DIR = Path("/run/gateway")
+LAN_CIDR = "10.200.0.0/24"
+LAN_IP = "10.200.0.1"
+TABLE = "100"
+SING_BOX_VERSION = "1.12.25"
+API = "https://app.bitlaunch.io/api"
+HOST_NAMES = {0: "DigitalOcean", 1: "Vultr", 2: "Linode", 4: "BitLaunch"}
+PENDING = {"", "launching", "pending", "provisioning", "creating", "new", "installing", "starting"}
+CHILDREN = []
+
+
+class ApiError(Exception):
+    def __init__(self, status, detail):
+        super().__init__(detail)
+        self.status = status
+        self.detail = detail
+
+
+def say(message):
+    print(message, flush=True)
+
+
+def fail(message):
+    say(message)
+    raise SystemExit(1)
+
+
+def run(args, check=True, input_text=None, timeout=None):
+    return subprocess.run(
+        args,
+        check=check,
+        input=input_text,
+        text=True,
+        timeout=timeout,
+        capture_output=True,
+    )
+
+
+def env(name, default=""):
+    return os.environ.get(name, default).strip()
+
+
+def require_env(name):
+    value = env(name)
+    if not value:
+        fail(f"{name} is empty. Set it in .env.")
+    return value
+
+
+def load_settings():
+    password = require_env("WIFI_PASSWORD")
+    if password == "change-me-now" or len(password) < 8 or len(password) > 63:
+        fail("WIFI_PASSWORD must be 8 to 63 characters, and not the example value.")
+    if any(ord(ch) < 32 for ch in password):
+        fail("WIFI_PASSWORD cannot contain a line break or control character.")
+    ssid = env("WIFI_SSID", "phone-gateway")
+    if not ssid or len(ssid.encode()) > 32 or any(ord(ch) < 32 for ch in ssid):
+        fail("WIFI_SSID must be 1 to 32 bytes and a single line.")
+    channel = int(env("WIFI_CHANNEL", "6") or "6")
+    if channel < 1 or channel > 13:
+        fail("WIFI_CHANNEL must be from 1 to 13.")
+    sni = env("REALITY_SNI", "www.microsoft.com")
+    if not sni or any(ch in sni for ch in " /\\") or "." not in sni:
+        fail("REALITY_SNI must be a hostname, such as www.microsoft.com.")
+    host_id = int(env("BITLAUNCH_HOST_ID", "4") or "4")
+    nord_target = env("NORDVPN_CONNECT")
+    if any(ord(ch) < 32 for ch in nord_target):
+        fail("NORDVPN_CONNECT must be a single line.")
+    if nord_target and not all(ch.isalnum() or ch in " _-" for ch in nord_target):
+        fail("NORDVPN_CONNECT must be a country or server name, such as Netherlands or uk715.")
+    vps_exit, oxylabs, nord_token = select_vps_exit()
+    return {
+        "token": require_env("BITLAUNCH_TOKEN"),
+        "region_query": require_env("BITLAUNCH_REGION"),
+        "host_id": host_id,
+        "size_query": env("BITLAUNCH_SIZE"),
+        "server_name": env("BITLAUNCH_SERVER_NAME", "phone-gateway"),
+        "wifi_interface": env("WIFI_INTERFACE"),
+        "ssid": ssid,
+        "password": password,
+        "channel": channel,
+        "sni": sni,
+        "nord_token": nord_token,
+        "nord_target": nord_target,
+        "vps_exit": vps_exit,
+        "oxylabs": oxylabs,
+    }
+
+
+def env_enabled(name, default=True):
+    raw = env(name)
+    if not raw:
+        return default
+    return raw.lower() not in {"0", "false", "no", "off"}
+
+
+def select_vps_exit():
+    username = env("OXYLABS_USERNAME")
+    password = env("OXYLABS_PASSWORD")
+    host = env("OXYLABS_HOST", "pr.oxylabs.io") or "pr.oxylabs.io"
+    port_text = env("OXYLABS_PORT", "7777") or "7777"
+    if bool(username) != bool(password):
+        fail("Set both OXYLABS_USERNAME and OXYLABS_PASSWORD, or leave both empty.")
+    oxylabs = None
+    if username:
+        if any(ord(ch) < 32 for ch in username + password):
+            fail("OXYLABS_USERNAME and OXYLABS_PASSWORD must be a single line.")
+        if any(ch in host for ch in " /\\"):
+            fail("OXYLABS_HOST must be a hostname, such as pr.oxylabs.io.")
+        try:
+            port = int(port_text)
+        except ValueError:
+            fail("OXYLABS_PORT must be a number.")
+        if port < 1 or port > 65535:
+            fail("OXYLABS_PORT must be from 1 to 65535.")
+        oxylabs = {"username": username, "password": password, "host": host, "port": port}
+    if not env_enabled("VPS_NEED_TUNNEL", True):
+        return "direct", None, env("NORDVPN_TOKEN")
+    if oxylabs:
+        return "oxylabs", oxylabs, env("NORDVPN_TOKEN")
+    return "nordvpn", None, require_env("NORDVPN_TOKEN")
+
+
+def api(token, method, path, body=None):
+    payload = None if body is None else json.dumps(body).encode()
+    last_unauthorized = ""
+    for header in (f"Bearer {token}", f"Bearer: {token}", token):
+        request = urllib.request.Request(API + path, data=payload, method=method)
+        request.add_header("Authorization", header)
+        request.add_header("Accept", "application/json")
+        if payload is not None:
+            request.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(request, timeout=90) as response:
+                raw = response.read().decode()
+                return json.loads(raw) if raw else {}
+        except urllib.error.HTTPError as error:
+            detail = error.read().decode("utf-8", "replace")
+            if error.code == 401:
+                last_unauthorized = detail
+                continue
+            raise ApiError(error.code, detail) from error
+        except urllib.error.URLError as error:
+            fail(f"BitLaunch API is unreachable ({error.reason}). The VM uplink has to reach https://app.bitlaunch.io.")
+    raise ApiError(401, last_unauthorized or "rejected token")
+
+
+def bl(token, method, path, body=None):
+    try:
+        return api(token, method, path, body)
+    except ApiError as error:
+        if error.status == 401:
+            fail("BitLaunch rejected BITLAUNCH_TOKEN.")
+        fail(f"BitLaunch {method} {path} returned {error.status}: {error.detail}")
+
+
+def unwrap_list(payload):
+    if isinstance(payload, list):
+        return payload
+    if isinstance(payload, dict):
+        for key in ("servers", "keys", "data", "result"):
+            value = payload.get(key)
+            if isinstance(value, list):
+                return value
+    return []
+
+
+def subregions_of(region):
+    found = list(region.get("subregions") or [])
+    single = region.get("subregion")
+    if isinstance(single, dict):
+        found.append(single)
+    return found
+
+
+def region_haystack(region, sub):
+    return " ".join(
+        str(part or "")
+        for part in (
+            region.get("name"),
+            region.get("iso"),
+            sub.get("id"),
+            sub.get("slug"),
+            sub.get("description"),
+        )
+    ).lower()
+
+
+def select_subregion(regions, query):
+    wanted = query.strip().lower()
+    pairs = [(region, sub) for region in regions for sub in subregions_of(region)]
+    exact = [
+        pair
+        for pair in pairs
+        if wanted in {str(pair[1].get("id", "")).lower(), str(pair[1].get("slug", "")).lower()}
+    ]
+    if exact:
+        return exact[0]
+    named = [
+        pair
+        for pair in pairs
+        if wanted in {(pair[0].get("name") or "").lower(), (pair[0].get("iso") or "").lower()}
+    ]
+    if named:
+        return named[0]
+    fuzzy = [pair for pair in pairs if wanted and wanted in region_haystack(*pair)]
+    names = {(pair[0].get("name") or "") for pair in fuzzy}
+    if len(names) == 1 and fuzzy:
+        return fuzzy[0]
+    listing = format_regions(regions)
+    if len(names) > 1:
+        fail(f"BITLAUNCH_REGION={query!r} matches more than one region. Use a code from this list:\n{listing}")
+    fail(f"BITLAUNCH_REGION={query!r} is not on this host. Available regions:\n{listing}")
+
+
+def format_regions(regions):
+    lines = []
+    for region in regions:
+        codes = ", ".join(str(sub.get("id") or sub.get("slug")) for sub in subregions_of(region)) or "(none)"
+        lines.append(f"  {region.get('name')} ({region.get('iso')}): {codes}")
+    return "\n".join(lines) if lines else "  (no regions returned)"
+
+
+def select_size(sizes, sub, query):
+    blocked = {str(item) for item in (sub.get("unavailableSizes") or [])}
+    usable = [size for size in sizes if str(size.get("id")) not in blocked and str(size.get("slug")) not in blocked]
+    if not usable:
+        fail(f"No server size is available in {sub.get('id')}.")
+    if query:
+        wanted = query.lower()
+        matches = [
+            size
+            for size in usable
+            if wanted in {str(size.get("id", "")).lower(), str(size.get("slug", "")).lower()}
+        ]
+        if not matches:
+            choices = ", ".join(str(size.get("id")) for size in usable)
+            fail(f"BITLAUNCH_SIZE={query!r} is not available here. Choices: {choices}")
+        return matches[0]
+    usable.sort(key=lambda size: (size.get("costPerMonth") or 10**9, size.get("memoryMB") or 0))
+    for size in usable:
+        if (size.get("memoryMB") or 0) >= 1024:
+            return size
+    return usable[0]
+
+
+def select_image(images, sub_id):
+    versions = []
+    for image in images:
+        if (image.get("type") or "image") != "image":
+            continue
+        if image.get("windows"):
+            continue
+        if str(sub_id) in {str(item) for item in (image.get("unavailableRegions") or [])}:
+            continue
+        name = (image.get("name") or "").lower()
+        if "ubuntu" not in name:
+            continue
+        found = list(image.get("versions") or [])
+        if isinstance(image.get("version"), dict):
+            found.append(image["version"])
+        for version in found:
+            versions.append(version)
+    if not versions:
+        fail("This host has no Ubuntu image in the selected region.")
+
+    def rank(version):
+        description = (version.get("description") or "").lower()
+        if "24.04" in description:
+            return 0
+        if "22.04" in description:
+            return 1
+        return 2
+
+    versions.sort(key=rank)
+    image_id = versions[0].get("id")
+    if image_id is None:
+        fail("Ubuntu image version did not include an id.")
+    return str(image_id), versions[0].get("description") or "Ubuntu"
+
+
+def server_ip(server):
+    for key in ("ipv4", "ipAddress", "ip", "publicIP"):
+        value = server.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return ""
+
+
+def supports_user_script(options):
+    host_options = options.get("hostOptions") or options.get("host_options") or {}
+    if "userScripts" in host_options:
+        return bool(host_options["userScripts"])
+    if "userScript" in host_options:
+        return bool(host_options["userScript"])
+    return True
+
+
+def reality_server_config(state, sni, oxylabs=None):
+    outbounds = [{"type": "direct", "tag": "direct"}]
+    route = None
+    if oxylabs:
+        outbounds = [
+            {
+                "type": "socks",
+                "tag": "oxylabs",
+                "server": oxylabs["host"],
+                "server_port": oxylabs["port"],
+                "version": "5",
+                "username": oxylabs["username"],
+                "password": oxylabs["password"],
+                "network": "tcp",
+            },
+            {"type": "direct", "tag": "direct"},
+        ]
+        route = {"final": "oxylabs"}
+    config = {
+        "log": {"level": "warn", "timestamp": True},
+        "inbounds": [
+            {
+                "type": "vless",
+                "tag": "vless-in",
+                "listen": "0.0.0.0",
+                "listen_port": 443,
+                "users": [{"uuid": state["uuid"]}],
+                "tls": {
+                    "enabled": True,
+                    "server_name": sni,
+                    "reality": {
+                        "enabled": True,
+                        "handshake": {"server": sni, "server_port": 443},
+                        "private_key": state["private_key"],
+                        "short_id": [state["short_id"]],
+                    },
+                },
+            }
+        ],
+        "outbounds": outbounds,
+    }
+    if route:
+        config["route"] = route
+    return config
+
+
+def reality_client_config(state, sni, address):
+    return {
+        "log": {"level": "info", "timestamp": True},
+        "dns": {
+            "servers": [
+                {
+                    "type": "tls",
+                    "tag": "remote",
+                    "server": "1.1.1.1",
+                    "server_port": 853,
+                    "detour": "proxy",
+                }
+            ],
+            "final": "remote",
+            "strategy": "ipv4_only",
+        },
+        "inbounds": [
+            {
+                "type": "tun",
+                "tag": "tun-in",
+                "interface_name": "gw0",
+                "address": ["172.16.0.1/30"],
+                "mtu": 1280,
+                "auto_route": False,
+                "strict_route": False,
+                "stack": "mixed",
+            }
+        ],
+        "outbounds": [
+            {
+                "type": "vless",
+                "tag": "proxy",
+                "server": address,
+                "server_port": 443,
+                "uuid": state["uuid"],
+                "tls": {
+                    "enabled": True,
+                    "server_name": sni,
+                    "utls": {"enabled": True, "fingerprint": "chrome"},
+                    "reality": {
+                        "enabled": True,
+                        "public_key": state["public_key"],
+                        "short_id": state["short_id"],
+                    },
+                },
+            }
+        ],
+        "route": {
+            "rules": [
+                {"action": "sniff"},
+                {"protocol": "dns", "action": "hijack-dns"},
+            ],
+            "final": "proxy",
+            "auto_detect_interface": True,
+        },
+    }
+
+
+def shell_quote(value):
+    return "'" + value.replace("'", "'\\''") + "'"
+
+
+def install_script(config, vps_exit, nord_token, nord_target):
+    blob = json.dumps(config, indent=2)
+    url = (
+        "https://github.com/SagerNet/sing-box/releases/download/"
+        f"v{SING_BOX_VERSION}/sing-box-{SING_BOX_VERSION}-linux-amd64.tar.gz"
+    )
+    script = r"""#!/bin/sh
+set -eu
+LOG=/var/log/gateway-init.log
+touch "$LOG"
+exec >>"$LOG" 2>&1
+echo "gateway init start"
+if ! command -v curl >/dev/null 2>&1 || ! command -v tar >/dev/null 2>&1 || ! command -v flock >/dev/null 2>&1; then
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update
+  apt-get install -y curl ca-certificates tar util-linux
+fi
+mkdir -p /var/lock
+exec 9>/var/lock/gateway-init.lock
+if ! flock -n 9; then
+  echo "gateway init is already running"
+  exit 0
+fi
+tmpdir=$(mktemp -d)
+ok=0
+attempt=0
+while [ "$attempt" -lt 10 ]; do
+  attempt=$((attempt + 1))
+  if curl -fL --retry 3 --retry-delay 2 -o "$tmpdir/sb.tgz" "@@URL@@"; then
+    ok=1
+    break
+  fi
+  sleep 8
+done
+test "$ok" = 1
+tar -xzf "$tmpdir/sb.tgz" -C "$tmpdir"
+bin=$(find "$tmpdir" -type f -name sing-box | head -n 1)
+test -n "$bin"
+install -m 755 "$bin" /usr/local/bin/sing-box
+mkdir -p /etc/sing-box
+cat > /etc/sing-box/config.json << 'ENDCONFIG'
+@@CONFIG@@
+ENDCONFIG
+chmod 600 /etc/sing-box/config.json
+/usr/local/bin/sing-box check -c /etc/sing-box/config.json
+cat > /etc/systemd/system/sing-box.service << 'ENDUNIT'
+[Unit]
+Description=sing-box gateway
+After=network-online.target gateway-uplink.service
+Wants=network-online.target gateway-uplink.service
+
+[Service]
+ExecStart=/usr/local/bin/sing-box run -c /etc/sing-box/config.json
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+ENDUNIT
+
+if [ "@@VPS_EXIT@@" = "nordvpn" ]; then
+NORD_TOKEN=@@NORD_TOKEN@@
+NORD_TARGET=@@NORD_TARGET@@
+if ! command -v nordvpn >/dev/null 2>&1; then
+  echo "Installing NordVPN CLI."
+  export DEBIAN_FRONTEND=noninteractive
+  pkg=$(mktemp)
+  curl -fsSL -o "$pkg" https://downloads.nordcdn.com/apps/linux/install.sh
+  sh "$pkg"
+  rm -f "$pkg"
+fi
+command -v nordvpn >/dev/null 2>&1
+if command -v systemctl >/dev/null 2>&1; then
+  systemctl enable --now nordvpnd
+fi
+echo "Waiting for nordvpnd."
+ready=0
+attempt=0
+while [ "$attempt" -lt 30 ]; do
+  attempt=$((attempt + 1))
+  if nordvpn status >/dev/null 2>&1; then
+    ready=1
+    break
+  fi
+  sleep 2
+done
+test "$ready" = 1
+if nordvpn account >/dev/null 2>&1; then
+  echo "NordVPN already logged in."
+else
+  echo "Logging in to NordVPN."
+  nordvpn login --token "$NORD_TOKEN"
+fi
+nordvpn set protocol NordLynx >/dev/null 2>&1 || nordvpn set technology NordLynx >/dev/null 2>&1 || true
+nordvpn set killswitch off >/dev/null 2>&1 || true
+nordvpn allowlist add port 22 >/dev/null 2>&1 || true
+nordvpn allowlist add port 443 >/dev/null 2>&1 || true
+iptables -C INPUT -p tcp --dport 22 -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -p tcp --dport 22 -j ACCEPT || true
+iptables -C INPUT -p tcp --dport 443 -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -p tcp --dport 443 -j ACCEPT || true
+
+if [ ! -s /etc/gateway-uplink ]; then
+  uplink=$(ip -4 route show default | head -n 1)
+  pub_gw=$(printf '%s\n' "$uplink" | awk '{for (i = 1; i <= NF; i++) if ($i == "via") print $(i + 1)}')
+  pub_if=$(printf '%s\n' "$uplink" | awk '{for (i = 1; i <= NF; i++) if ($i == "dev") print $(i + 1)}')
+  pub_ip=$(ip -4 -o addr show dev "$pub_if" scope global | awk '{print $4}' | cut -d/ -f1 | head -n 1)
+  test -n "$pub_gw"
+  test -n "$pub_if"
+  test -n "$pub_ip"
+  umask 077
+  cat > /etc/gateway-uplink << EOF
+PUB_GW=$pub_gw
+PUB_IF=$pub_if
+PUB_IP=$pub_ip
+EOF
+  chmod 600 /etc/gateway-uplink
+fi
+cat > /usr/local/sbin/gateway-uplink-route << 'ENDROUTE'
+#!/bin/sh
+set -eu
+. /etc/gateway-uplink
+sysctl -w net.ipv4.conf.all.rp_filter=2
+sysctl -w net.ipv4.conf.default.rp_filter=2
+if [ -e "/proc/sys/net/ipv4/conf/$PUB_IF/rp_filter" ]; then
+  sysctl -w "net.ipv4.conf.$PUB_IF.rp_filter=2"
+fi
+mkdir -p /etc/sysctl.d
+cat > /etc/sysctl.d/99-gateway-uplink.conf << EOF
+net.ipv4.conf.all.rp_filter=2
+net.ipv4.conf.default.rp_filter=2
+net.ipv4.conf.$PUB_IF.rp_filter=2
+EOF
+touch /etc/iproute2/rt_tables
+grep -q '^183 gatewayuplink$' /etc/iproute2/rt_tables || echo '183 gatewayuplink' >> /etc/iproute2/rt_tables
+ip route replace default via "$PUB_GW" dev "$PUB_IF" table gatewayuplink
+while ip rule del from "$PUB_IP" lookup gatewayuplink 2>/dev/null; do
+  :
+done
+ip rule add from "$PUB_IP" lookup gatewayuplink priority 50
+ENDROUTE
+chmod 755 /usr/local/sbin/gateway-uplink-route
+cat > /etc/systemd/system/gateway-uplink.service << 'ENDUPLINK'
+[Unit]
+Description=Keep the VPS public address reachable beside NordVPN
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/gateway-uplink-route
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+ENDUPLINK
+/usr/local/sbin/gateway-uplink-route
+systemctl daemon-reload
+systemctl enable gateway-uplink.service
+
+echo "Connecting the VPS to NordVPN. This retries until it is up."
+attempt=0
+while true; do
+  attempt=$((attempt + 1))
+  if [ -n "$NORD_TARGET" ]; then
+    echo "Attempt $attempt: nordvpn connect $NORD_TARGET"
+    nordvpn connect "$NORD_TARGET" || true
+  else
+    echo "Attempt $attempt: nordvpn connect"
+    nordvpn connect || true
+  fi
+  if nordvpn status 2>/dev/null | grep -q "Status: Connected"; then
+    break
+  fi
+  echo "NordVPN is not connected yet. Retrying in 10 seconds."
+  sleep 10
+done
+if [ -n "$NORD_TARGET" ]; then
+  nordvpn set autoconnect on "$NORD_TARGET" >/dev/null 2>&1 || nordvpn set autoconnect on >/dev/null 2>&1 || true
+else
+  nordvpn set autoconnect on >/dev/null 2>&1 || true
+fi
+/usr/local/sbin/gateway-uplink-route
+nordvpn status || true
+fi
+if [ "@@VPS_EXIT@@" != "nordvpn" ]; then
+  echo "VPS exit is @@VPS_EXIT@@. NordVPN is not connected on this VPS."
+  if command -v nordvpn >/dev/null 2>&1; then
+    nordvpn set autoconnect off >/dev/null 2>&1 || true
+    nordvpn disconnect >/dev/null 2>&1 || true
+    systemctl disable --now nordvpnd >/dev/null 2>&1 || true
+  fi
+fi
+systemctl daemon-reload
+systemctl enable --now sing-box
+if command -v ufw >/dev/null 2>&1; then
+  ufw allow 443/tcp || true
+  ufw allow 22/tcp || true
+fi
+echo "gateway init done"
+"""
+    if vps_exit not in {"nordvpn", "oxylabs", "direct"}:
+        fail(f"Unknown VPS exit {vps_exit}.")
+    return (
+        script.replace("@@URL@@", url)
+        .replace("@@CONFIG@@", blob)
+        .replace("@@VPS_EXIT@@", vps_exit)
+        .replace("@@NORD_TOKEN@@", shell_quote(nord_token if vps_exit == "nordvpn" else ""))
+        .replace("@@NORD_TARGET@@", shell_quote(nord_target if vps_exit == "nordvpn" else ""))
+    )
+
+
+def load_state():
+    path = STATE_DIR / "state.json"
+    if not path.exists():
+        return {}
+    return json.loads(path.read_text())
+
+
+def save_state(state):
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(STATE_DIR, 0o700)
+    target = STATE_DIR / "state.json"
+    temporary = STATE_DIR / "state.json.tmp"
+    temporary.write_text(json.dumps(state, indent=2) + "\n")
+    os.chmod(temporary, 0o600)
+    temporary.replace(target)
+
+
+def ensure_identity(state, sni):
+    key_path = STATE_DIR / "id_ed25519"
+    if not key_path.exists():
+        run(["ssh-keygen", "-q", "-t", "ed25519", "-f", str(key_path), "-N", "", "-C", "phone-gateway"])
+        os.chmod(key_path, 0o600)
+    if not state.get("uuid"):
+        state["uuid"] = run(["sing-box", "generate", "uuid"]).stdout.strip()
+    if not state.get("private_key") or not state.get("public_key"):
+        generated = run(["sing-box", "generate", "reality-keypair"]).stdout
+        for line in generated.splitlines():
+            if line.startswith("PrivateKey:"):
+                state["private_key"] = line.split(":", 1)[1].strip()
+            if line.startswith("PublicKey:"):
+                state["public_key"] = line.split(":", 1)[1].strip()
+        if not state.get("private_key") or not state.get("public_key"):
+            fail(f"Could not read a Reality keypair from sing-box:\n{generated}")
+    if not state.get("short_id"):
+        state["short_id"] = secrets.token_hex(8)
+    if not state.get("password"):
+        state["password"] = secrets.token_urlsafe(18)
+    state["sni"] = sni
+    save_state(state)
+    return state
+
+
+def ensure_ssh_key(token, state, server_name):
+    public_key = (STATE_DIR / "id_ed25519.pub").read_text().strip()
+    listed = unwrap_list(bl(token, "GET", "/ssh-keys"))
+    for key in listed:
+        if (key.get("content") or "").strip() == public_key:
+            state["ssh_key_id"] = key["id"]
+            save_state(state)
+            return key["id"]
+    created = bl(token, "POST", "/ssh-keys", {"name": f"gateway-{server_name}"[:32], "content": public_key})
+    key_id = created.get("id") or (created.get("key") or {}).get("id")
+    if not key_id:
+        fail(f"BitLaunch accepted the SSH key but returned no id: {created}")
+    state["ssh_key_id"] = key_id
+    save_state(state)
+    return key_id
+
+
+def list_servers(token):
+    return unwrap_list(bl(token, "GET", "/servers"))
+
+
+def show_server(token, server_id):
+    payload = api(token, "GET", f"/servers/{server_id}")
+    if isinstance(payload, dict) and isinstance(payload.get("server"), dict):
+        return payload["server"]
+    return payload
+
+
+def wait_until_ready(token, server_id):
+    deadline = time.time() + 600
+    last = ""
+    while time.time() < deadline:
+        try:
+            server = show_server(token, server_id)
+        except ApiError as error:
+            say(f"VPS status check returned {error.status}. Retrying.")
+            time.sleep(10)
+            continue
+        status = str(server.get("status") or "").lower()
+        address = server_ip(server)
+        summary = f"status={status or 'unknown'} ip={address or '-'}"
+        if summary != last:
+            say(f"VPS {server_id}: {summary}")
+            last = summary
+        if status in {"error", "failed", "stopped", "deleted"}:
+            fail(f"VPS entered {status}: {server.get('errorText') or server}")
+        if address and status not in PENDING:
+            return address, server
+        time.sleep(10)
+    fail("The VPS did not receive an address within 10 minutes.")
+
+
+def port_open(address, port, timeout=5):
+    try:
+        with socket.create_connection((address, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def wait_for_port(address, port, seconds):
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        if port_open(address, port):
+            return True
+        time.sleep(5)
+    return False
+
+
+def push_over_ssh(address, script):
+    say(f"Configuring {address} over SSH.")
+    known_hosts = STATE_DIR / "known_hosts"
+    completed = run(
+        [
+            "ssh",
+            "-i",
+            str(STATE_DIR / "id_ed25519"),
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            "-o",
+            f"UserKnownHostsFile={known_hosts}",
+            "-o",
+            "ConnectTimeout=20",
+            "-o",
+            "BatchMode=yes",
+            f"root@{address}",
+            "sh -s",
+        ],
+        check=False,
+        input_text=script,
+        timeout=None,
+    )
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout or "").strip()
+        fail(f"SSH setup failed on {address}.\n{detail}")
+    say("SSH setup finished.")
+
+
+def create_server(token, settings, state, script):
+    options = bl(token, "GET", f"/hosts-create-options/{settings['host_id']}")
+    if options.get("available") is False:
+        fail(f"{HOST_NAMES.get(settings['host_id'], settings['host_id'])} is marked unavailable.")
+    region, sub = select_subregion(options.get("region") or [], settings["region_query"])
+    size = select_size(options.get("size") or [], sub, settings["size_query"])
+    image_id, image_name = select_image(options.get("image") or [], sub.get("id"))
+    say(
+        f"Creating {settings['server_name']} on {HOST_NAMES.get(settings['host_id'], settings['host_id'])} "
+        f"in {region.get('name')} ({sub.get('id')}), image {image_name}, size {size.get('id')}."
+    )
+    body = {
+        "server": {
+            "name": settings["server_name"],
+            "hostID": settings["host_id"],
+            "hostImageID": image_id,
+            "sizeID": size["id"],
+            "regionID": str(sub.get("id")),
+            "sshKeys": [state["ssh_key_id"]],
+            "password": state["password"],
+        }
+    }
+    if supports_user_script(options):
+        body["server"]["initscript"] = script
+    else:
+        say("This host does not accept an init script. Setup will continue over SSH.")
+    try:
+        created = api(token, "POST", "/servers", body)
+    except ApiError as error:
+        if "initscript" in body["server"] and "init" in error.detail.lower():
+            say("The init script was rejected. Setup will continue over SSH.")
+            del body["server"]["initscript"]
+            created = bl(token, "POST", "/servers", body)
+        else:
+            fail(f"BitLaunch POST /servers returned {error.status}: {error.detail}")
+    server = created.get("server") if isinstance(created.get("server"), dict) else created
+    server_id = server.get("id")
+    if not server_id:
+        fail(f"Create server returned no id: {created}")
+    state["server_id"] = server_id
+    state["host_id"] = settings["host_id"]
+    state["region_id"] = str(sub.get("id"))
+    state["region_name"] = region.get("name")
+    state["deployed"] = ""
+    save_state(state)
+    return server_id
+
+
+def deployment_id(state, settings):
+    parts = [state["uuid"], state["short_id"], state["public_key"], settings["sni"], settings["vps_exit"]]
+    if settings["vps_exit"] == "nordvpn":
+        parts.append(settings["nord_target"])
+        parts.append(hashlib.sha256(settings["nord_token"].encode()).hexdigest()[:12])
+    elif settings["vps_exit"] == "oxylabs":
+        oxy = settings["oxylabs"]
+        parts.append(oxy["host"])
+        parts.append(str(oxy["port"]))
+        parts.append(hashlib.sha256(f"{oxy['username']}\n{oxy['password']}".encode()).hexdigest()[:12])
+    return "|".join(parts)
+
+
+def find_server(token, settings, state):
+    if state.get("server_id"):
+        try:
+            return show_server(token, state["server_id"])
+        except ApiError as error:
+            if error.status != 404:
+                fail(f"BitLaunch GET /servers/{state['server_id']} returned {error.status}: {error.detail}")
+            state["server_id"] = ""
+            state["deployed"] = ""
+    for candidate in list_servers(token):
+        if candidate.get("name") == settings["server_name"]:
+            state["server_id"] = candidate.get("id")
+            save_state(state)
+            return candidate
+    return None
+
+
+def require_tunnel(address, script, state, settings, created):
+    current = deployment_id(state, settings)
+    notes = {
+        "nordvpn": "The VPS connects to NordVPN before it opens the tunnel.",
+        "oxylabs": "The VPS sends phone traffic through Oxylabs and does not connect to NordVPN.",
+        "direct": "The VPS opens the tunnel without NordVPN or Oxylabs.",
+    }
+    if created:
+        say(f"Waiting for first-boot setup on {address}. {notes[settings['vps_exit']]}")
+        if wait_for_port(address, 443, 900):
+            state["deployed"] = current
+            save_state(state)
+            return
+    elif state.get("deployed") == current:
+        say(f"Waiting for the tunnel port on {address}.")
+        if wait_for_port(address, 443, 45):
+            return
+    else:
+        say("This VPS does not yet have the current tunnel and exit setup. Updating it over SSH.")
+    say("Port 443 is not serving this tunnel yet.")
+    if not wait_for_port(address, 22, 45):
+        fail(
+            "The VPS is up, but neither 443 nor SSH port 22 is reachable from the VM. "
+            "A filtered uplink often drops port 22. Use a new BITLAUNCH_SERVER_NAME so the "
+            "server can install itself on first boot, from a network that can reach the BitLaunch API."
+        )
+    push_over_ssh(address, script)
+    if not wait_for_port(address, 443, 900):
+        fail(f"Setup ran, but {address}:443 is still closed. Check /var/log/gateway-init.log on the VPS.")
+    state["deployed"] = current
+    save_state(state)
+
+
+def ensure_server(settings, state):
+    token = settings["token"]
+    ensure_ssh_key(token, state, settings["server_name"])
+    oxylabs = settings["oxylabs"] if settings["vps_exit"] == "oxylabs" else None
+    if settings["vps_exit"] == "oxylabs":
+        say(f"VPS exit: Oxylabs {oxylabs['host']}:{oxylabs['port']}.")
+    elif settings["vps_exit"] == "nordvpn":
+        say(f"VPS exit: NordVPN ({settings['nord_target'] or 'a recommended server'}).")
+    else:
+        say("VPS exit: direct. NordVPN and Oxylabs stay off on the VPS.")
+    script = install_script(
+        reality_server_config(state, settings["sni"], oxylabs),
+        settings["vps_exit"],
+        settings["nord_token"],
+        settings["nord_target"],
+    )
+    server = find_server(token, settings, state)
+    if server is None:
+        server_id = create_server(token, settings, state, script)
+    else:
+        server_id = server.get("id") or state["server_id"]
+        state["server_id"] = server_id
+        save_state(state)
+        say(f"Reusing VPS {server_id} ({settings['server_name']}).")
+    address, live = wait_until_ready(token, server_id)
+    state["address"] = address
+    state["region_name"] = live.get("region") or state.get("region_name") or live.get("regionID")
+    save_state(state)
+    require_tunnel(address, script, state, settings, server is None)
+    return address
+
+
+def default_interface():
+    completed = run(["ip", "-4", "route", "show", "default"], check=False)
+    for line in (completed.stdout or "").splitlines():
+        parts = line.split()
+        if "dev" in parts:
+            return parts[parts.index("dev") + 1]
+    return ""
+
+
+def wireless_interfaces():
+    found = []
+    root = Path("/sys/class/net")
+    if not root.exists():
+        return found
+    for entry in root.iterdir():
+        if (entry / "wireless").exists() or (entry / "phy80211").exists():
+            found.append(entry.name)
+    return sorted(found)
+
+
+def supports_ap(interface):
+    info = run(["iw", "dev", interface, "info"], check=False)
+    phy_index = ""
+    for line in (info.stdout or "").splitlines():
+        stripped = line.strip()
+        if stripped.startswith("wiphy "):
+            phy_index = stripped.split()[1]
+    if not phy_index:
+        return False
+    listing = run(["iw", "phy", f"phy{phy_index}", "info"], check=False)
+    in_modes = False
+    for line in (listing.stdout or "").splitlines():
+        if "Supported interface modes" in line:
+            in_modes = True
+            continue
+        if in_modes and line and not line.startswith((" ", "\t")):
+            break
+        if in_modes and line.strip() == "* AP":
+            return True
+    return False
+
+
+def choose_interface(requested):
+    if requested:
+        if not Path(f"/sys/class/net/{requested}").exists():
+            fail(
+                f"WIFI_INTERFACE={requested} is not in this VM. "
+                "Pass the USB adapter through to the VM, then check `ip link`."
+            )
+        return requested
+    uplink = default_interface()
+    choices = [name for name in wireless_interfaces() if name != uplink]
+    if not choices:
+        visible = ", ".join(wireless_interfaces()) or "none"
+        fail(
+            "No USB wireless interface is visible in the VM. "
+            f"Wireless interfaces seen: {visible}. Uplink interface: {uplink or 'none'}. "
+            "The adapter has to be attached to the VM, and the VM kernel needs its driver."
+        )
+    if len(choices) > 1:
+        fail("More than one wireless interface is available. Set WIFI_INTERFACE to one of: " + ", ".join(choices))
+    return choices[0]
+
+
+def write_hostapd(interface, settings):
+    config = "\n".join(
+        [
+            f"interface={interface}",
+            "driver=nl80211",
+            f"ssid={settings['ssid']}",
+            "hw_mode=g",
+            f"channel={settings['channel']}",
+            "ieee80211n=1",
+            "wmm_enabled=1",
+            "auth_algs=1",
+            "wpa=2",
+            f"wpa_passphrase={settings['password']}",
+            "wpa_key_mgmt=WPA-PSK",
+            "rsn_pairwise=CCMP",
+            "",
+        ]
+    )
+    path = RUN_DIR / "hostapd.conf"
+    path.write_text(config)
+    os.chmod(path, 0o600)
+    return path
+
+
+def write_dnsmasq(interface):
+    config = "\n".join(
+        [
+            f"interface={interface}",
+            "bind-interfaces",
+            "except-interface=lo",
+            "dhcp-range=10.200.0.50,10.200.0.150,255.255.255.0,12h",
+            f"dhcp-option=option:router,{LAN_IP}",
+            "dhcp-option=option:dns-server,1.1.1.1",
+            "dhcp-option=option:mtu,1280",
+            "port=0",
+            "dhcp-authoritative",
+            "",
+        ]
+    )
+    path = RUN_DIR / "dnsmasq.conf"
+    path.write_text(config)
+    return path
+
+
+def delete_rules():
+    while True:
+        completed = run(["ip", "rule", "del", "from", LAN_CIDR, "lookup", TABLE], check=False)
+        if completed.returncode != 0:
+            break
+
+
+def ensure_chain(command, table, chain, jump_chain):
+    run([command, "-t", table, "-N", chain], check=False)
+    run([command, "-t", table, "-F", chain], check=False)
+    probe = run([command, "-t", table, "-C", jump_chain, "-j", chain], check=False)
+    if probe.returncode != 0:
+        run([command, "-t", table, "-I", jump_chain, "1", "-j", chain])
+
+
+def install_firewall(interface):
+    run(["sysctl", "-w", "net.ipv4.ip_forward=1"])
+    run(["sysctl", "-w", f"net.ipv6.conf.{interface}.disable_ipv6=1"], check=False)
+    delete_rules()
+    run(["ip", "rule", "add", "from", LAN_CIDR, "lookup", TABLE, "priority", "100"])
+    run(["ip", "route", "replace", "blackhole", "default", "table", TABLE])
+    ensure_chain("iptables", "filter", "GATEWAY", "FORWARD")
+    run(["iptables", "-A", "GATEWAY", "-i", interface, "-o", "gw0", "-j", "ACCEPT"])
+    run(
+        [
+            "iptables",
+            "-A",
+            "GATEWAY",
+            "-i",
+            "gw0",
+            "-o",
+            interface,
+            "-m",
+            "conntrack",
+            "--ctstate",
+            "RELATED,ESTABLISHED",
+            "-j",
+            "ACCEPT",
+        ]
+    )
+    run(["iptables", "-A", "GATEWAY", "-i", interface, "-j", "REJECT", "--reject-with", "icmp-net-unreachable"])
+    ensure_chain("iptables", "mangle", "GATEWAY_MSS", "FORWARD")
+    run(
+        [
+            "iptables",
+            "-t",
+            "mangle",
+            "-A",
+            "GATEWAY_MSS",
+            "-p",
+            "tcp",
+            "--tcp-flags",
+            "SYN,RST",
+            "SYN",
+            "-j",
+            "TCPMSS",
+            "--clamp-mss-to-pmtu",
+        ]
+    )
+    run(["ip6tables", "-N", "GATEWAY6"], check=False)
+    run(["ip6tables", "-F", "GATEWAY6"], check=False)
+    probe = run(["ip6tables", "-C", "FORWARD", "-j", "GATEWAY6"], check=False)
+    if probe.returncode != 0:
+        run(["ip6tables", "-I", "FORWARD", "1", "-j", "GATEWAY6"], check=False)
+    run(["ip6tables", "-A", "GATEWAY6", "-i", interface, "-j", "REJECT"], check=False)
+
+
+def open_route():
+    run(["ip", "route", "replace", "default", "dev", "gw0", "table", TABLE])
+
+
+def close_route():
+    run(["ip", "route", "replace", "blackhole", "default", "table", TABLE], check=False)
+
+
+def ensure_address(interface):
+    run(["ip", "addr", "replace", f"{LAN_IP}/24", "dev", interface], check=False)
+    run(["ip", "link", "set", interface, "up"], check=False)
+
+
+def spawn(args):
+    process = subprocess.Popen(args)
+    CHILDREN.append(process)
+    return process
+
+
+def stop_children():
+    for process in CHILDREN:
+        if process.poll() is None:
+            process.terminate()
+    deadline = time.time() + 5
+    for process in CHILDREN:
+        remaining = max(0, deadline - time.time())
+        try:
+            process.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            process.kill()
+
+
+def cleanup(interface):
+    stop_children()
+    close_route()
+    delete_rules()
+    for command, table, chain, parent in (
+        ("iptables", "filter", "GATEWAY", "FORWARD"),
+        ("iptables", "mangle", "GATEWAY_MSS", "FORWARD"),
+        ("ip6tables", "filter", "GATEWAY6", "FORWARD"),
+    ):
+        run([command, "-t", table, "-D", parent, "-j", chain], check=False)
+        run([command, "-t", table, "-F", chain], check=False)
+        run([command, "-t", table, "-X", chain], check=False)
+    if interface:
+        run(["ip", "link", "set", interface, "down"], check=False)
+
+
+def wait_for_interface(name, process, seconds=20):
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        if Path(f"/sys/class/net/{name}").exists():
+            return
+        if process.poll() is not None:
+            fail(f"{name} did not appear because the process exited.")
+        time.sleep(0.5)
+    fail(f"{name} did not appear.")
+
+
+def supervise(interface, client_config, hostapd_config, dnsmasq_config, summary):
+    sing = spawn(["sing-box", "run", "-c", str(client_config)])
+    wait_for_interface("gw0", sing)
+    open_route()
+    run(["ip", "link", "set", interface, "down"], check=False)
+    hostapd = spawn(["hostapd", str(hostapd_config)])
+    time.sleep(1)
+    if hostapd.poll() is not None:
+        fail("hostapd exited. The USB adapter may not be in AP mode, or the VM does not own it.")
+    ensure_address(interface)
+    dnsmasq = spawn(["dnsmasq", "-k", "-C", str(dnsmasq_config)])
+    time.sleep(1)
+    if dnsmasq.poll() is not None:
+        fail("dnsmasq exited. Another DHCP server may already be bound to the adapter.")
+    say(summary)
+    failures = 0
+    healthy = 0
+    while True:
+        failed = False
+        if sing.poll() is not None:
+            failed = True
+            say("Tunnel process stopped. Phone traffic is blocked until it returns.")
+            close_route()
+            sing = spawn(["sing-box", "run", "-c", str(client_config)])
+            wait_for_interface("gw0", sing)
+            open_route()
+        if hostapd.poll() is not None:
+            failed = True
+            say("Access point stopped. Starting it again.")
+            hostapd = spawn(["hostapd", str(hostapd_config)])
+        if dnsmasq.poll() is not None:
+            failed = True
+            ensure_address(interface)
+            dnsmasq = spawn(["dnsmasq", "-k", "-C", str(dnsmasq_config)])
+        if failed:
+            healthy = 0
+            failures += 1
+            if failures > 5:
+                fail("The access point or tunnel stopped repeatedly.")
+        else:
+            healthy += 1
+            if healthy >= 3:
+                failures = 0
+        ensure_address(interface)
+        time.sleep(2)
+
+
+def main():
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        fail("Run this container as root so it can configure the adapter and routing.")
+    settings = load_settings()
+    RUN_DIR.mkdir(parents=True, exist_ok=True)
+    interface = choose_interface(settings["wifi_interface"])
+    if not supports_ap(interface):
+        fail(f"{interface} has no AP mode in this VM. The kernel driver is missing or the adapter cannot host an access point.")
+    say(f"USB access point interface: {interface}")
+    run(["rfkill", "unblock", "all"], check=False)
+    state = ensure_identity(load_state(), settings["sni"])
+    address = ensure_server(settings, state)
+    client = reality_client_config(state, settings["sni"], address)
+    client_path = RUN_DIR / "client.json"
+    client_path.write_text(json.dumps(client, indent=2) + "\n")
+    os.chmod(client_path, 0o600)
+    checked = run(["sing-box", "check", "-c", str(client_path)], check=False)
+    if checked.returncode != 0:
+        fail("Local tunnel config is invalid.\n" + (checked.stderr or checked.stdout or ""))
+    install_firewall(interface)
+    hostapd_config = write_hostapd(interface, settings)
+    dnsmasq_config = write_dnsmasq(interface)
+    region = state.get("region_name") or state.get("region_id") or settings["region_query"]
+    summary = "\n".join(
+        [
+            "",
+            "GO",
+            f"Wi-Fi name: {settings['ssid']}",
+            "Wi-Fi password: value of WIFI_PASSWORD in .env",
+            f"VPS address: {address}",
+            f"Region: {region}",
+            {
+                "nordvpn": "A phone that joins this Wi-Fi reaches the internet from the VPS NordVPN exit.",
+                "oxylabs": "A phone that joins this Wi-Fi reaches the internet from the VPS Oxylabs exit.",
+                "direct": "A phone that joins this Wi-Fi reaches the internet from the VPS address.",
+            }[settings["vps_exit"]],
+            "The tunnel to the VPS is carried on the VM NordVPN uplink.",
+            "",
+        ]
+    )
+    stopping = {"interface": interface}
+
+    def handle_stop(signum, _frame):
+        say("Stopping.")
+        cleanup(stopping["interface"])
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, handle_stop)
+    signal.signal(signal.SIGINT, handle_stop)
+    try:
+        supervise(interface, client_path, hostapd_config, dnsmasq_config, summary)
+    finally:
+        cleanup(interface)
+
+
+if __name__ == "__main__":
+    main()
