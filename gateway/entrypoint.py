@@ -924,15 +924,23 @@ def deployment_id(state, settings):
     return "|".join(parts)
 
 
+def server_is_gone(error):
+    detail = (error.detail or "").lower()
+    return error.status == 404 or (error.status == 400 and "not found" in detail)
+
+
 def find_server(token, settings, state):
     if state.get("server_id"):
         try:
             return show_server(token, state["server_id"])
         except ApiError as error:
-            if error.status != 404:
+            if not server_is_gone(error):
                 fail(f"BitLaunch GET /servers/{state['server_id']} returned {error.status}: {error.detail}")
+            say(f"Saved VPS {state['server_id']} no longer exists. Creating a new one.")
             state["server_id"] = ""
+            state["address"] = ""
             state["deployed"] = ""
+            save_state(state)
     for candidate in list_servers(token):
         if candidate.get("name") == settings["server_name"]:
             state["server_id"] = candidate.get("id")
