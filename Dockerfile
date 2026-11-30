@@ -16,7 +16,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         procps \
     && rm -rf /var/lib/apt/lists/*
 
-ARG SING_BOX_VERSION=1.12.25
+ARG SING_BOX_VERSION=1.14.6
 ARG TARGETARCH
 RUN curl -fsSL -o /tmp/sb.tgz \
         "https://github.com/SagerNet/sing-box/releases/download/v${SING_BOX_VERSION}/sing-box-${SING_BOX_VERSION}-linux-${TARGETARCH}.tar.gz" \

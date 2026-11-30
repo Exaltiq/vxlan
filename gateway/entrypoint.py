@@ -20,7 +20,7 @@ RUN_DIR = Path("/run/gateway")
 LAN_CIDR = "10.200.0.0/24"
 LAN_IP = "10.200.0.1"
 TABLE = "100"
-SING_BOX_VERSION = "1.12.25"
+SING_BOX_VERSION = "1.14.6"
 HOST_NAMES = {0: "DigitalOcean", 1: "Vultr", 2: "Linode", 4: "BitLaunch"}
 PENDING = {"", "launching", "pending", "provisioning", "creating", "new", "installing", "starting"}
 CHILDREN = []
@@ -1017,7 +1017,7 @@ def create_server(token, settings, state, script):
 
 
 def deployment_id(state, settings):
-    parts = [state["uuid"], state["short_id"], state["public_key"], settings["sni"], settings["vps_exit"]]
+    parts = [SING_BOX_VERSION, state["uuid"], state["short_id"], state["public_key"], settings["sni"], settings["vps_exit"]]
     if settings["vps_exit"] == "nordvpn":
         parts.append(settings["nord_target"])
         parts.append(hashlib.sha256(settings["nord_token"].encode()).hexdigest()[:12])
