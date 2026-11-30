@@ -520,9 +520,9 @@ if ! command -v curl >/dev/null 2>&1 || ! command -v tar >/dev/null 2>&1 || ! co
 fi
 mkdir -p /var/lock
 exec 9>/var/lock/gateway-init.lock
-if ! flock -n 9; then
-  echo "gateway init is already running"
-  exit 0
+if ! flock -w 180 9; then
+  echo "gateway init lock is still held"
+  exit 1
 fi
 tmpdir=$(mktemp -d)
 ok=0
@@ -705,7 +705,12 @@ if [ "@@VPS_EXIT@@" != "nordvpn" ]; then
   fi
 fi
 systemctl daemon-reload
-systemctl enable --now sing-box
+systemctl enable sing-box
+systemctl restart sing-box
+pid=$(systemctl show -p MainPID --value sing-box)
+test -n "$pid"
+test "$pid" != 0
+/proc/"$pid"/exe version
 if command -v ufw >/dev/null 2>&1; then
   ufw allow 443/tcp || true
   ufw allow 22/tcp || true
@@ -931,9 +936,24 @@ def wait_until_ssh(address, sni, state, seconds, accept_tunnel):
     return ""
 
 
-def singbox_active(address, state):
-    completed = ssh_command(address, "systemctl is-active sing-box", state, timeout=25, marker="active")
-    return ssh_ok(completed, "active") and (completed.stdout or "").strip() == "active"
+def remote_singbox_version(address, state):
+    completed = ssh_command(
+        address,
+        "pid=$(systemctl show -p MainPID --value sing-box); "
+        "test -n \"$pid\" && test \"$pid\" != 0 && /proc/$pid/exe version",
+        state,
+        timeout=25,
+    )
+    if completed is None or completed.returncode != 0:
+        return ""
+    for line in (completed.stdout or "").splitlines():
+        if "sing-box version" in line:
+            return line.strip()
+    return ""
+
+
+def singbox_current(address, state):
+    return SING_BOX_VERSION in remote_singbox_version(address, state)
 
 
 def setup_log(address, state):
@@ -948,8 +968,9 @@ def wait_until_tunnel(address, state, seconds):
     deadline = time.time() + seconds
     last = ""
     while time.time() < deadline:
-        if singbox_active(address, state) or tunnel_is_serving(address, state.get("sni", "")):
-            say(f"Tunnel service is active on {address}.")
+        version = remote_singbox_version(address, state)
+        if SING_BOX_VERSION in version:
+            say(f"Tunnel service is active on {address} ({version}).")
             return True
         log = setup_log(address, state).strip().splitlines()
         summary = log[-1] if log else "setup has not written a log yet"
@@ -1061,28 +1082,23 @@ def require_tunnel(address, script, state, settings, created):
         "oxylabs": "The VPS sends phone traffic through Oxylabs and does not connect to NordVPN.",
         "direct": "The VPS opens the tunnel without NordVPN or Oxylabs.",
     }
-    mode = wait_until_ssh(address, settings["sni"], state, 600, state.get("deployed") in ("", current))
-    if mode == "tunnel":
-        say(notes[settings["vps_exit"]])
-        say(f"The tunnel on {address} is ready.")
-        state["deployed"] = current
-        save_state(state)
-        return
+    mode = wait_until_ssh(address, settings["sni"], state, 600, False)
     if mode != "ssh":
         fail(
             f"{address} did not accept SSH within 10 minutes, and it is not serving the tunnel yet. "
             "The same server is reused when this starts again."
         )
     say(notes[settings["vps_exit"]])
-    if state.get("deployed") == current and singbox_active(address, state):
-        say(f"Tunnel on {address} is already running.")
+    if state.get("deployed") == current and singbox_current(address, state):
+        say(f"Tunnel on {address} is already running ({remote_singbox_version(address, state)}).")
         return
     if created:
         say("The server accepted SSH. Waiting for its first-boot setup to install the tunnel.")
         deadline = time.time() + 180
         while time.time() < deadline:
-            if singbox_active(address, state) or tunnel_is_serving(address, settings["sni"]):
-                say(f"Tunnel service is active on {address}.")
+            version = remote_singbox_version(address, state)
+            if SING_BOX_VERSION in version:
+                say(f"Tunnel service is active on {address} ({version}).")
                 state["deployed"] = current
                 save_state(state)
                 return
