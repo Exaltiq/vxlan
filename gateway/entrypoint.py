@@ -2,16 +2,17 @@
 """Phone Wi-Fi gateway. Client traffic leaves through a BitLaunch VPS, then NordVPN."""
 
 import hashlib
+import http.client
 import json
 import os
 import secrets
 import signal
 import socket
+import ssl
+import struct
 import subprocess
 import sys
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 
 STATE_DIR = Path("/var/lib/gateway")
@@ -20,7 +21,6 @@ LAN_CIDR = "10.200.0.0/24"
 LAN_IP = "10.200.0.1"
 TABLE = "100"
 SING_BOX_VERSION = "1.12.25"
-API = "https://app.bitlaunch.io/api"
 HOST_NAMES = {0: "DigitalOcean", 1: "Vultr", 2: "Linode", 4: "BitLaunch"}
 PENDING = {"", "launching", "pending", "provisioning", "creating", "new", "installing", "starting"}
 CHILDREN = []
@@ -138,28 +138,108 @@ def select_vps_exit():
     return "nordvpn", None, require_env("NORDVPN_TOKEN")
 
 
-def api(token, method, path, body=None):
-    payload = None if body is None else json.dumps(body).encode()
-    last_unauthorized = ""
-    for header in (f"Bearer {token}", f"Bearer: {token}", token):
-        request = urllib.request.Request(API + path, data=payload, method=method)
-        request.add_header("Authorization", header)
-        request.add_header("Accept", "application/json")
-        if payload is not None:
-            request.add_header("Content-Type", "application/json")
+def dns_ipv4(server, host):
+    query_id = secrets.token_bytes(2)
+    question = b"".join(bytes([len(label)]) + label.encode() for label in host.split(".")) + b"\x00"
+    packet = query_id + b"\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" + question + b"\x00\x01\x00\x01"
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.settimeout(3)
+    try:
+        sock.sendto(packet, (server, 53))
+        data, _ = sock.recvfrom(2048)
+    finally:
+        sock.close()
+    if data[:2] != query_id or data[3] & 0x0F:
+        return []
+    index = 12
+    while data[index]:
+        index += data[index] + 1
+    index += 5
+    addresses = []
+    for _ in range(int.from_bytes(data[6:8], "big")):
+        if data[index] & 0xC0 == 0xC0:
+            index += 2
+        else:
+            while data[index]:
+                index += data[index] + 1
+            index += 1
+        record_type, _, _, length = struct.unpack("!HHIH", data[index : index + 10])
+        index += 10
+        record = data[index : index + length]
+        index += length
+        if record_type == 1 and length == 4:
+            addresses.append(socket.inet_ntoa(record))
+    return addresses
+
+
+def api_addresses(host):
+    found = []
+    for resolver in ("1.1.1.1", "8.8.8.8"):
         try:
-            with urllib.request.urlopen(request, timeout=90) as response:
-                raw = response.read().decode()
-                return json.loads(raw) if raw else {}
-        except urllib.error.HTTPError as error:
-            detail = error.read().decode("utf-8", "replace")
-            if error.code == 401:
-                last_unauthorized = detail
-                continue
-            raise ApiError(error.code, detail) from error
-        except urllib.error.URLError as error:
-            fail(f"BitLaunch API is unreachable ({error.reason}). The VM uplink has to reach https://app.bitlaunch.io.")
-    raise ApiError(401, last_unauthorized or "rejected token")
+            found.extend(dns_ipv4(resolver, host))
+        except OSError:
+            continue
+    if not found:
+        try:
+            infos = socket.getaddrinfo(host, 443, socket.AF_INET, socket.SOCK_STREAM)
+        except socket.gaierror as error:
+            fail(f"Could not resolve {host} ({error}).")
+        found.extend(item[4][0] for item in infos)
+    addresses = []
+    for address in found:
+        if address not in addresses:
+            addresses.append(address)
+    return addresses
+
+
+class PinnedHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, host, address, timeout):
+        super().__init__(host, timeout=timeout, context=ssl.create_default_context())
+        self._address = address
+
+    def connect(self):
+        raw = socket.create_connection((self._address, self.port), self.timeout)
+        self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
+
+
+def api(token, method, path, body=None):
+    host = "app.bitlaunch.io"
+    payload = None if body is None else json.dumps(body).encode()
+    failures = []
+    unauthorized = False
+    for address in api_addresses(host):
+        for header in (f"Bearer {token}", f"Bearer: {token}"):
+            connection = PinnedHTTPSConnection(host, address, 90)
+            try:
+                headers = {
+                    "Authorization": header,
+                    "Accept": "application/json",
+                    "User-Agent": "phone-gateway",
+                    "Connection": "close",
+                }
+                if payload is not None:
+                    headers["Content-Type"] = "application/json"
+                connection.request(method, "/api" + path, body=payload, headers=headers)
+                response = connection.getresponse()
+                raw = response.read().decode("utf-8", "replace")
+                if 200 <= response.status < 300:
+                    return json.loads(raw) if raw else {}
+                if response.status == 401:
+                    unauthorized = True
+                    continue
+                failures.append(f"{address} returned {response.status}: {raw[:180].strip()}")
+                if response.status != 404:
+                    raise ApiError(response.status, failures[-1])
+            except ApiError:
+                raise
+            except OSError as error:
+                failures.append(f"{address} unreachable ({error})")
+            finally:
+                connection.close()
+    if unauthorized and not failures:
+        raise ApiError(401, "rejected token")
+    detail = "; ".join(failures) or "no response"
+    raise ApiError(404 if any("returned 404" in item for item in failures) else 0, detail)
 
 
 def bl(token, method, path, body=None):
