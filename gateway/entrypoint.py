@@ -86,7 +86,17 @@ def load_settings():
         fail("NORDVPN_CONNECT must be a single line.")
     if nord_target and not all(ch.isalnum() or ch in " _-" for ch in nord_target):
         fail("NORDVPN_CONNECT must be a country or server name, such as Netherlands or uk715.")
+    vm_tunnel = env_enabled("VM_NEED_TUNNEL", False)
+    vm_nord_target = env("VM_NORDVPN_CONNECT")
+    if any(ord(ch) < 32 for ch in vm_nord_target):
+        fail("VM_NORDVPN_CONNECT must be a single line.")
+    if vm_nord_target and not all(ch.isalnum() or ch in " _-" for ch in vm_nord_target):
+        fail("VM_NORDVPN_CONNECT must be a country or server name, such as Netherlands or uk715.")
+    if vm_tunnel and not vm_nord_target:
+        fail("Set VM_NORDVPN_CONNECT in .env, or set VM_NEED_TUNNEL=false.")
     vps_exit, oxylabs, nord_token = select_vps_exit()
+    if vm_tunnel and not nord_token:
+        fail("VM_NEED_TUNNEL needs NORDVPN_TOKEN in .env.")
     return {
         "token": require_env("BITLAUNCH_TOKEN"),
         "region_query": require_env("BITLAUNCH_REGION"),
@@ -100,6 +110,8 @@ def load_settings():
         "sni": sni,
         "nord_token": nord_token,
         "nord_target": nord_target,
+        "vm_tunnel": vm_tunnel,
+        "vm_nord_target": vm_nord_target,
         "vps_exit": vps_exit,
         "oxylabs": oxylabs,
     }
@@ -568,12 +580,20 @@ RestartSec=2
 WantedBy=multi-user.target
 ENDUNIT
 
+if [ "@@VPS_EXIT@@" = "oxylabs" ]; then
+  echo "VPS exit is Oxylabs. sing-box uses the online proxy. There is no Oxylabs package to install."
+fi
 if [ "@@VPS_EXIT@@" = "nordvpn" ]; then
 NORD_TOKEN=@@NORD_TOKEN@@
 NORD_TARGET=@@NORD_TARGET@@
-if ! command -v nordvpn >/dev/null 2>&1; then
-  echo "Installing NordVPN CLI."
-  export DEBIAN_FRONTEND=noninteractive
+export DEBIAN_FRONTEND=noninteractive
+if command -v nordvpn >/dev/null 2>&1; then
+  echo "NordVPN is already installed. Updating from the official repository when a newer package is available."
+  if ! apt-get update || ! apt-get install -y nordvpn; then
+    echo "Leaving the installed NordVPN in place."
+  fi
+else
+  echo "Installing NordVPN from the official repository."
   pkg=$(mktemp)
   curl -fsSL -o "$pkg" https://downloads.nordcdn.com/apps/linux/install.sh
   sh "$pkg"
@@ -1160,6 +1180,78 @@ def require_tunnel(address, script, state, settings, created):
     save_state(state)
 
 
+def host_shell(args, timeout=90):
+    try:
+        return run(["nsenter", "-t", "1", "-m", "-u", "-i", "-n", "--", *args], check=False, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None
+
+
+def vm_nordvpn(args, timeout=90):
+    return host_shell(["/usr/bin/nordvpn", *args], timeout=timeout)
+
+
+def vm_nordvpn_connected():
+    completed = vm_nordvpn(["status"], timeout=30)
+    if completed is None:
+        return False
+    return "Status: Connected" in (completed.stdout or "")
+
+
+def connect_vm_nordvpn(settings):
+    target = settings["vm_nord_target"]
+    say(f"Connecting the VM to NordVPN ({target}) for BitLaunch. Wi-Fi stays down until this disconnects.")
+    started = host_shell(["systemctl", "enable", "--now", "nordvpnd"], timeout=60)
+    if started is None or started.returncode != 0:
+        detail = "" if started is None else (started.stderr or started.stdout or "").strip()
+        fail(
+            "nordvpnd is not running on the VM. Install the bundled NordVPN package with ./init.sh.\n"
+            + detail
+        )
+    vm_nordvpn(["set", "killswitch", "off"])
+    vm_nordvpn(["set", "autoconnect", "off"])
+    vm_nordvpn(["set", "lan-discovery", "on"])
+    account = vm_nordvpn(["account"], timeout=30)
+    if account is None or account.returncode != 0:
+        logged_in = vm_nordvpn(["login", "--token", settings["nord_token"]], timeout=60)
+        if logged_in is None or logged_in.returncode != 0:
+            detail = "" if logged_in is None else (logged_in.stderr or logged_in.stdout or "").strip()
+            fail("NordVPN rejected NORDVPN_TOKEN on the VM.\n" + detail)
+    protocols = ("nordwhisper", "openvpn_tcp", "openvpn_udp")
+    for attempt in range(1, 21):
+        if (attempt - 1) % 10 == 0:
+            protocol = protocols[((attempt - 1) // 10) % 3]
+            say(f"VM NordVPN protocol: {protocol}.")
+            vm_nordvpn(["disconnect"], timeout=30)
+            changed = vm_nordvpn(["set", "protocol", protocol], timeout=30)
+            if changed is None or changed.returncode != 0:
+                detail = "" if changed is None else (changed.stderr or changed.stdout or "").strip()
+                say(f"Could not set protocol {protocol}. {detail}")
+        say(f"VM NordVPN attempt {attempt} of 20.")
+        vm_nordvpn(["connect", target], timeout=90)
+        if vm_nordvpn_connected():
+            say("VM NordVPN is connected.")
+            return
+        say("VM NordVPN is not connected yet.")
+        time.sleep(10)
+    fail(
+        f"VM NordVPN did not connect to {target} after 20 attempts. "
+        "Change VM_NORDVPN_CONNECT in .env and start again."
+    )
+
+
+def disconnect_vm_nordvpn():
+    probe = host_shell(["test", "-x", "/usr/bin/nordvpn"], timeout=15)
+    if probe is None or probe.returncode != 0:
+        return
+    say("Disconnecting VM NordVPN before Wi-Fi.")
+    vm_nordvpn(["set", "autoconnect", "off"], timeout=30)
+    vm_nordvpn(["set", "killswitch", "off"], timeout=30)
+    vm_nordvpn(["disconnect"], timeout=60)
+    if vm_nordvpn_connected():
+        fail("NordVPN is still connected on the VM. Wi-Fi will not start while that uplink is inside NordVPN.")
+
+
 def use_saved_vps(state, script, settings):
     address = state.get("address") or ""
     if not address or not state.get("private_key") or not state.get("public_key"):
@@ -1181,7 +1273,19 @@ def ensure_server(settings, state):
         and state.get("deployed") == deployment_id(state, settings)
     ):
         say(f"Saved VPS {state['address']} already has this tunnel. Starting Wi-Fi without contacting BitLaunch.")
+        if settings["vm_tunnel"]:
+            disconnect_vm_nordvpn()
         return state["address"]
+    if settings["vm_tunnel"]:
+        connect_vm_nordvpn(settings)
+    try:
+        return provision_server(settings, state)
+    finally:
+        if settings["vm_tunnel"]:
+            disconnect_vm_nordvpn()
+
+
+def provision_server(settings, state):
     token = settings["token"]
     oxylabs = settings["oxylabs"] if settings["vps_exit"] == "oxylabs" else None
     if settings["vps_exit"] == "oxylabs":

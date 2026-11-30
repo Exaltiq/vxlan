@@ -79,4 +79,41 @@ if [ "$wifi_password" = "change-me-now" ] || [ "${#wifi_password}" -lt 8 ] || [ 
   exit 1
 fi
 
+install_vm_nordvpn() {
+  deb=$ROOT/third_party/nordvpn_6.1.1_amd64.deb
+  if [ ! -f "$deb" ]; then
+    echo "Missing the bundled NordVPN package: $deb" >&2
+    exit 1
+  fi
+  bundled=$(dpkg-deb -f "$deb" Version)
+  installed=$(dpkg-query -W -f='${Version}' nordvpn 2>/dev/null || true)
+  if [ -n "$installed" ] && dpkg --compare-versions "$installed" ge "$bundled"; then
+    echo "NordVPN ${installed} is already installed on the VM. Skipping the bundled package."
+  else
+    if [ -n "$installed" ]; then
+      echo "Updating VM NordVPN from ${installed} to the bundled ${bundled}."
+    else
+      echo "Installing NordVPN ${bundled} on the VM from the bundled package."
+    fi
+    apt-get install -y "$deb"
+  fi
+  systemctl enable --now nordvpnd
+}
+
+vm_tunnel=$(printf '%s' "$(read_env VM_NEED_TUNNEL)" | tr '[:upper:]' '[:lower:]')
+case "$vm_tunnel" in
+  1|true|yes|on)
+    if [ -z "$(read_env VM_NORDVPN_CONNECT)" ]; then
+      echo "Set VM_NORDVPN_CONNECT in .env, then run ./init.sh again." >&2
+      exit 1
+    fi
+    if [ "$arch" != "amd64" ]; then
+      echo "The bundled NordVPN package is amd64. This VM is ${arch}." >&2
+      exit 1
+    fi
+    echo "The VM uses NordVPN only while reaching BitLaunch."
+    install_vm_nordvpn
+    ;;
+esac
+
 docker compose up --build

@@ -39,7 +39,9 @@ Leave the VM's virtual NIC on NAT. Do not pass the laptop's internal Wi-Fi card 
 
 ## Run it
 
-Clone this repository on the VM. `init.sh` installs the USB adapter modules and Docker, then starts the gateway. The VM has no NordVPN client. Its NAT uplink follows the host, so a NordVPN connection on the host covers the VM too. The first run creates `.env` and stops so the secrets can be filled in. Run it again after that.
+Clone this repository on the VM. `init.sh` installs the USB adapter modules and Docker, then starts the gateway. The first run creates `.env` and stops so the secrets can be filled in. Run it again after that.
+
+`VM_NEED_TUNNEL=true` installs NordVPN on the VM from the bundled package, or skips that install when the same version or a newer one is already there. The VM connects only while BitLaunch or the VPS setup needs it. `VM_NORDVPN_CONNECT` is the country or server, such as `Netherlands` or `uk715`. It tries NordWhisper, then OpenVPN TCP, switching after every 10 failures, and stops after 20 failures so the country can be changed. NordVPN is disconnected before Wi-Fi starts. Leave the flag false and the VM does not start NordVPN.
 
 ```bash
 sudo ./init.sh
@@ -49,7 +51,7 @@ Set `BITLAUNCH_TOKEN`, `BITLAUNCH_REGION`, `WIFI_PASSWORD`, and `NORDVPN_TOKEN`.
 
 `NORDVPN_TOKEN` is an access token from Nord Account, under NordVPN. It is shown once. Only the VPS logs in with it. `NORDVPN_CONNECT` is optional: a country or server such as `Netherlands` or `uk715`. Leave it empty and NordVPN picks a recommended server. `logout` without `--persist-token` expires the token.
 
-`VPS_NEED_TUNNEL=false` means the VPS connects to neither NordVPN nor Oxylabs, and a website sees the BitLaunch address. When the flag is not false, set both `OXYLABS_USERNAME` and `OXYLABS_PASSWORD` and the VPS sends phone traffic out through that Oxylabs proxy instead of NordVPN. The username is the proxy user from the Oxylabs dashboard, such as `customer-USERNAME` or `customer-USERNAME-cc-US`. `OXYLABS_HOST` and `OXYLABS_PORT` default to the residential endpoint `pr.oxylabs.io:7777`. Leave the Oxylabs username and password empty and the VPS logs in to NordVPN with `NORDVPN_TOKEN`. It starts on NordWhisper. After every 10 failed attempts it switches protocol, in order: NordWhisper, OpenVPN TCP, OpenVPN UDP, then back to NordWhisper.
+`VPS_NEED_TUNNEL=false` means the VPS connects to neither NordVPN nor Oxylabs, and a website sees the BitLaunch address. When the flag is not false, set both `OXYLABS_USERNAME` and `OXYLABS_PASSWORD` and the VPS sends phone traffic out through that Oxylabs proxy instead of NordVPN. The username is the proxy user from the Oxylabs dashboard, such as `customer-USERNAME` or `customer-USERNAME-cc-US`. `OXYLABS_HOST` and `OXYLABS_PORT` default to the residential endpoint `pr.oxylabs.io:7777`. Leave the Oxylabs username and password empty and the VPS logs in to NordVPN with `NORDVPN_TOKEN`. The VPS installs that client from Nord's online repository. If it is already installed, the VPS updates it or keeps the current package. Oxylabs is the online proxy in the sing-box config, so there is no Oxylabs package. The VPS NordVPN client starts on NordWhisper. After every 10 failed attempts it switches protocol, in order: NordWhisper, OpenVPN TCP, OpenVPN UDP, then back to NordWhisper.
 
 On first boot the VPS applies the exit chosen above, then opens the tunnel. A later start updates an existing VPS over SSH.
 
