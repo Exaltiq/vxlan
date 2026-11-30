@@ -888,7 +888,21 @@ def ssh_reason(completed):
     return (lines[-1] if lines else "connection failed")[:200]
 
 
-def ssh_command(address, remote, state, timeout=40, input_text=None, marker=""):
+def host_key_changed(completed):
+    if completed is None:
+        return False
+    text = ((completed.stderr or "") + (completed.stdout or "")).lower()
+    return "host key verification failed" in text or "remote host identification has changed" in text
+
+
+def forget_host_key(address):
+    known_hosts = STATE_DIR / "known_hosts"
+    if known_hosts.exists():
+        run(["ssh-keygen", "-f", str(known_hosts), "-R", address], check=False)
+    say(f"Removed the old host key for {address}. This address belongs to a rebuilt VPS.")
+
+
+def ssh_once(address, remote, state, timeout, input_text, marker):
     if not state.get("use_password"):
         completed = run_ssh(ssh_args(address, remote, True), timeout, input_text)
         if ssh_ok(completed, marker) or not ssh_auth_failed(completed) or not state.get("password"):
@@ -901,6 +915,14 @@ def ssh_command(address, remote, state, timeout=40, input_text=None, marker=""):
         input_text,
         password_env(state["password"]),
     )
+
+
+def ssh_command(address, remote, state, timeout=40, input_text=None, marker=""):
+    completed = ssh_once(address, remote, state, timeout, input_text, marker)
+    if host_key_changed(completed):
+        forget_host_key(address)
+        completed = ssh_once(address, remote, state, timeout, input_text, marker)
+    return completed
 
 
 def tunnel_is_serving(address, sni):
