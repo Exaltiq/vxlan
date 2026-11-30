@@ -817,66 +817,141 @@ def wait_until_ready(token, server_id):
     fail("The VPS did not receive an address within 10 minutes.")
 
 
-def ssh_command(address, remote, timeout=40):
-    known_hosts = STATE_DIR / "known_hosts"
+def ssh_args(address, remote, key):
+    args = ["ssh"]
+    if key:
+        args += ["-i", str(STATE_DIR / "id_ed25519"), "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes"]
+    else:
+        args += ["-o", "PreferredAuthentications=password", "-o", "PubkeyAuthentication=no"]
+    args += [
+        "-o",
+        "StrictHostKeyChecking=accept-new",
+        "-o",
+        f"UserKnownHostsFile={STATE_DIR / 'known_hosts'}",
+        "-o",
+        "ConnectTimeout=15",
+        f"root@{address}",
+        remote,
+    ]
+    return args
+
+
+def password_env(password):
+    path = STATE_DIR / "askpass"
+    path.write_text("#!/bin/sh\nprintf '%s\\n' " + shell_quote(password) + "\n")
+    os.chmod(path, 0o700)
+    env = os.environ.copy()
+    env["SSH_ASKPASS"] = str(path)
+    env["SSH_ASKPASS_REQUIRE"] = "force"
+    env["DISPLAY"] = "none"
+    return env
+
+
+def run_ssh(args, timeout, input_text=None, env=None):
     try:
-        return run(
-            [
-                "ssh",
-                "-i",
-                str(STATE_DIR / "id_ed25519"),
-                "-o",
-                "StrictHostKeyChecking=accept-new",
-                "-o",
-                f"UserKnownHostsFile={known_hosts}",
-                "-o",
-                "ConnectTimeout=15",
-                "-o",
-                "BatchMode=yes",
-                f"root@{address}",
-                remote,
-            ],
+        return subprocess.run(
+            args,
             check=False,
+            input=input_text,
+            text=True,
             timeout=timeout,
+            capture_output=True,
+            env=env,
+            start_new_session=True,
         )
     except subprocess.TimeoutExpired:
         return None
 
 
-def wait_until_ssh(address, seconds):
-    say(f"Waiting until {address} accepts SSH. A new server often needs several minutes before it can be used.")
+def ssh_ok(completed, marker):
+    if completed is None or completed.returncode != 0:
+        return False
+    return marker in (completed.stdout or "") if marker else True
+
+
+def ssh_auth_failed(completed):
+    if completed is None:
+        return False
+    text = ((completed.stderr or "") + (completed.stdout or "")).lower()
+    return "permission denied" in text or "authentication failed" in text
+
+
+def ssh_reason(completed):
+    if completed is None:
+        return "timed out"
+    lines = [line.strip() for line in f"{completed.stderr or ''}\n{completed.stdout or ''}".splitlines() if line.strip()]
+    return (lines[-1] if lines else "connection failed")[:200]
+
+
+def ssh_command(address, remote, state, timeout=40, input_text=None, marker=""):
+    if not state.get("use_password"):
+        completed = run_ssh(ssh_args(address, remote, True), timeout, input_text)
+        if ssh_ok(completed, marker) or not ssh_auth_failed(completed) or not state.get("password"):
+            return completed
+        state["use_password"] = True
+        say("The VPS rejected the saved SSH key. Trying the server password.")
+    return run_ssh(
+        ssh_args(address, remote, False),
+        timeout,
+        input_text,
+        password_env(state["password"]),
+    )
+
+
+def tunnel_is_serving(address, sni):
+    if not sni:
+        return False
+    probe_name = "example.org" if sni != "example.org" else "example.net"
+    try:
+        raw = socket.create_connection((address, 443), 8)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        sock = context.wrap_socket(raw, server_hostname=probe_name)
+        certificate = sock.getpeercert(binary_form=True) or b""
+        sock.close()
+    except (OSError, ssl.SSLError):
+        return False
+    return sni.encode() in certificate
+
+
+def wait_until_ssh(address, sni, state, seconds, accept_tunnel):
+    say(f"Waiting until {address} is usable. The tunnel can be ready before an SSH login succeeds.")
     deadline = time.time() + seconds
     while time.time() < deadline:
-        completed = ssh_command(address, "echo gateway-ssh-ok", timeout=25)
-        if completed is not None and completed.returncode == 0 and "gateway-ssh-ok" in (completed.stdout or ""):
+        if accept_tunnel and tunnel_is_serving(address, sni):
+            say(f"{address} is serving the tunnel.")
+            return "tunnel"
+        completed = ssh_command(address, "echo gateway-ssh-ok", state, timeout=25, marker="gateway-ssh-ok")
+        if ssh_ok(completed, "gateway-ssh-ok"):
             say(f"SSH to {address} is ready.")
-            return True
-        say(f"SSH to {address} is not ready yet.")
+            return "ssh"
+        say(f"SSH to {address} is not ready yet: {ssh_reason(completed)}")
         time.sleep(10)
-    return False
+    return ""
 
 
-def singbox_active(address):
-    completed = ssh_command(address, "systemctl is-active sing-box", timeout=25)
-    return completed is not None and completed.returncode == 0 and (completed.stdout or "").strip() == "active"
+def singbox_active(address, state):
+    completed = ssh_command(address, "systemctl is-active sing-box", state, timeout=25, marker="active")
+    return ssh_ok(completed, "active") and (completed.stdout or "").strip() == "active"
 
 
-def setup_log(address):
-    completed = ssh_command(address, "tail -n 20 /var/log/gateway-init.log 2>/dev/null || true", timeout=25)
+def setup_log(address, state):
+    completed = ssh_command(address, "tail -n 20 /var/log/gateway-init.log 2>/dev/null || true", state, timeout=25)
     if completed is None:
         return ""
     return completed.stdout or ""
 
 
-def wait_until_tunnel(address, seconds):
+def wait_until_tunnel(address, state, seconds):
     say(f"Waiting until the tunnel service is running on {address}.")
     deadline = time.time() + seconds
     last = ""
     while time.time() < deadline:
-        if singbox_active(address):
+        if singbox_active(address, state) or tunnel_is_serving(address, state.get("sni", "")):
             say(f"Tunnel service is active on {address}.")
             return True
-        log = setup_log(address).strip().splitlines()
+        log = setup_log(address, state).strip().splitlines()
         summary = log[-1] if log else "setup has not written a log yet"
         if summary != last:
             say(f"VPS setup: {summary}")
@@ -885,32 +960,11 @@ def wait_until_tunnel(address, seconds):
     return False
 
 
-def push_over_ssh(address, script):
+def push_over_ssh(address, script, state):
     say(f"Configuring {address} over SSH.")
-    known_hosts = STATE_DIR / "known_hosts"
-    completed = run(
-        [
-            "ssh",
-            "-i",
-            str(STATE_DIR / "id_ed25519"),
-            "-o",
-            "StrictHostKeyChecking=accept-new",
-            "-o",
-            f"UserKnownHostsFile={known_hosts}",
-            "-o",
-            "ConnectTimeout=20",
-            "-o",
-            "BatchMode=yes",
-            f"root@{address}",
-            "sh -s",
-        ],
-        check=False,
-        input_text=script,
-        timeout=None,
-    )
-    if completed.returncode != 0:
-        detail = (completed.stderr or completed.stdout or "").strip()
-        fail(f"SSH setup failed on {address}.\n{detail}")
+    completed = ssh_command(address, "sh -s", state, timeout=900, input_text=script)
+    if not ssh_ok(completed, ""):
+        fail(f"SSH setup failed on {address}.\n{ssh_reason(completed)}")
     say("SSH setup finished.")
 
 
@@ -1007,27 +1061,34 @@ def require_tunnel(address, script, state, settings, created):
         "oxylabs": "The VPS sends phone traffic through Oxylabs and does not connect to NordVPN.",
         "direct": "The VPS opens the tunnel without NordVPN or Oxylabs.",
     }
-    if not wait_until_ssh(address, 600):
+    mode = wait_until_ssh(address, settings["sni"], state, 600, state.get("deployed") in ("", current))
+    if mode == "tunnel":
+        say(notes[settings["vps_exit"]])
+        say(f"The tunnel on {address} is ready.")
+        state["deployed"] = current
+        save_state(state)
+        return
+    if mode != "ssh":
         fail(
-            f"{address} did not accept SSH within 10 minutes. BitLaunch can show an IP while the "
-            "server is still installing. Start this again in a few minutes; the same server is reused."
+            f"{address} did not accept SSH within 10 minutes, and it is not serving the tunnel yet. "
+            "The same server is reused when this starts again."
         )
     say(notes[settings["vps_exit"]])
-    if state.get("deployed") == current and singbox_active(address):
+    if state.get("deployed") == current and singbox_active(address, state):
         say(f"Tunnel on {address} is already running.")
         return
     if created:
         say("The server accepted SSH. Waiting for its first-boot setup to install the tunnel.")
         deadline = time.time() + 180
         while time.time() < deadline:
-            if singbox_active(address):
+            if singbox_active(address, state) or tunnel_is_serving(address, settings["sni"]):
                 say(f"Tunnel service is active on {address}.")
                 state["deployed"] = current
                 save_state(state)
                 return
-            if "gateway init start" in setup_log(address):
+            if "gateway init start" in setup_log(address, state):
                 say("First-boot setup is running.")
-                if not wait_until_tunnel(address, 900):
+                if not wait_until_tunnel(address, state, 900):
                     fail(
                         f"First-boot setup did not leave sing-box running on {address}. "
                         "Check /var/log/gateway-init.log on the VPS."
@@ -1039,8 +1100,8 @@ def require_tunnel(address, script, state, settings, created):
         say("First-boot setup did not start. Sending the setup over SSH.")
     else:
         say("Sending the tunnel setup over SSH.")
-    push_over_ssh(address, script)
-    if not wait_until_tunnel(address, 900):
+    push_over_ssh(address, script, state)
+    if not wait_until_tunnel(address, state, 900):
         fail(f"Setup ran, but sing-box is not active on {address}. Check /var/log/gateway-init.log on the VPS.")
     state["deployed"] = current
     save_state(state)
