@@ -21,6 +21,7 @@ LAN_CIDR = "10.200.0.0/24"
 LAN_IP = "10.200.0.1"
 TABLE = "100"
 SING_BOX_VERSION = "1.14.6"
+TUNNEL_REVISION = "mux-h2-dns-udp"
 HOST_NAMES = {0: "DigitalOcean", 1: "Vultr", 2: "Linode", 4: "BitLaunch"}
 PENDING = {"", "launching", "pending", "provisioning", "creating", "new", "installing", "starting"}
 CHILDREN = []
@@ -422,6 +423,7 @@ def reality_server_config(state, sni, oxylabs=None):
                 "listen": "0.0.0.0",
                 "listen_port": 443,
                 "users": [{"uuid": state["uuid"]}],
+                "multiplex": {"enabled": True, "padding": True},
                 "tls": {
                     "enabled": True,
                     "server_name": sni,
@@ -446,15 +448,10 @@ def reality_client_config(state, sni, address):
         "log": {"level": "info", "timestamp": True},
         "dns": {
             "servers": [
-                {
-                    "type": "tls",
-                    "tag": "remote",
-                    "server": "1.1.1.1",
-                    "server_port": 853,
-                    "detour": "proxy",
-                }
+                {"type": "udp", "tag": "cloudflare", "server": "1.1.1.1", "server_port": 53, "detour": "proxy"},
+                {"type": "udp", "tag": "google", "server": "8.8.8.8", "server_port": 53, "detour": "proxy"},
             ],
-            "final": "remote",
+            "final": "cloudflare",
             "strategy": "ipv4_only",
         },
         "inbounds": [
@@ -476,6 +473,14 @@ def reality_client_config(state, sni, address):
                 "server": address,
                 "server_port": 443,
                 "uuid": state["uuid"],
+                "connect_timeout": "8s",
+                "multiplex": {
+                    "enabled": True,
+                    "protocol": "h2mux",
+                    "max_connections": 4,
+                    "min_streams": 4,
+                    "padding": True,
+                },
                 "tls": {
                     "enabled": True,
                     "server_name": sni,
@@ -1062,7 +1067,15 @@ def create_server(token, settings, state, script):
 
 
 def deployment_id(state, settings):
-    parts = [SING_BOX_VERSION, state["uuid"], state["short_id"], state["public_key"], settings["sni"], settings["vps_exit"]]
+    parts = [
+        SING_BOX_VERSION,
+        TUNNEL_REVISION,
+        state["uuid"],
+        state["short_id"],
+        state["public_key"],
+        settings["sni"],
+        settings["vps_exit"],
+    ]
     if settings["vps_exit"] == "nordvpn":
         parts.append(settings["nord_target"])
         parts.append(hashlib.sha256(settings["nord_token"].encode()).hexdigest()[:12])
