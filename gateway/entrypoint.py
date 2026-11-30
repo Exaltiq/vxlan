@@ -236,6 +236,8 @@ def api(token, method, path, body=None):
                 failures.append(f"{address} unreachable ({error})")
             finally:
                 connection.close()
+        if any(item.startswith(f"{address} returned 404") for item in failures):
+            break
     if unauthorized and not failures:
         raise ApiError(401, "rejected token")
     detail = "; ".join(failures) or "no response"
@@ -1145,9 +1147,29 @@ def require_tunnel(address, script, state, settings, created):
     save_state(state)
 
 
+def use_saved_vps(state, script, settings):
+    address = state.get("address") or ""
+    if not address or not state.get("private_key") or not state.get("public_key"):
+        return ""
+    say(
+        f"BitLaunch API is not usable from this network. "
+        f"Using the saved VPS {address}. A new server can only be created from a network that reaches the API."
+    )
+    require_tunnel(address, script, state, settings, False)
+    return address
+
+
 def ensure_server(settings, state):
+    if (
+        state.get("address")
+        and state.get("private_key")
+        and state.get("public_key")
+        and state.get("uuid")
+        and state.get("deployed") == deployment_id(state, settings)
+    ):
+        say(f"Saved VPS {state['address']} already has this tunnel. Starting Wi-Fi without contacting BitLaunch.")
+        return state["address"]
     token = settings["token"]
-    ensure_ssh_key(token, state, settings["server_name"])
     oxylabs = settings["oxylabs"] if settings["vps_exit"] == "oxylabs" else None
     if settings["vps_exit"] == "oxylabs":
         say(f"VPS exit: Oxylabs {oxylabs['host']}:{oxylabs['port']}.")
@@ -1161,6 +1183,14 @@ def ensure_server(settings, state):
         settings["nord_token"],
         settings["nord_target"],
     )
+    try:
+        api(token, "GET", "/ssh-keys")
+    except ApiError as error:
+        saved = use_saved_vps(state, script, settings)
+        if saved:
+            return saved
+        fail(f"BitLaunch GET /ssh-keys returned {error.status}: {error.detail}")
+    ensure_ssh_key(token, state, settings["server_name"])
     server = find_server(token, settings, state)
     if server is None:
         server_id = create_server(token, settings, state, script)
