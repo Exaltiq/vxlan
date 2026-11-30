@@ -3,7 +3,6 @@ services:
     build: .
     image: phone-gateway:local
     network_mode: host
-    pid: host
     privileged: true
     env_file:
       - .env

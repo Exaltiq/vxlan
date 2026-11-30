@@ -42,11 +42,6 @@ if ! has_wireless; then
 fi
 
 arch=$(dpkg --print-architecture)
-if [ "$arch" != "amd64" ]; then
-  echo "This VM is ${arch}. The bundled NordVPN package is amd64." >&2
-  exit 1
-fi
-
 if ! command -v docker >/dev/null 2>&1 || ! docker compose version >/dev/null 2>&1; then
   echo "Installing Docker Engine and the Compose plugin."
   apt-get update
@@ -84,5 +79,4 @@ if [ "$wifi_password" = "change-me-now" ] || [ "${#wifi_password}" -lt 8 ] || [ 
   exit 1
 fi
 
-"$ROOT/scripts/nordvpn-connect.sh"
 docker compose up --build
