@@ -817,20 +817,71 @@ def wait_until_ready(token, server_id):
     fail("The VPS did not receive an address within 10 minutes.")
 
 
-def port_open(address, port, timeout=5):
+def ssh_command(address, remote, timeout=40):
+    known_hosts = STATE_DIR / "known_hosts"
     try:
-        with socket.create_connection((address, port), timeout=timeout):
-            return True
-    except OSError:
-        return False
+        return run(
+            [
+                "ssh",
+                "-i",
+                str(STATE_DIR / "id_ed25519"),
+                "-o",
+                "StrictHostKeyChecking=accept-new",
+                "-o",
+                f"UserKnownHostsFile={known_hosts}",
+                "-o",
+                "ConnectTimeout=15",
+                "-o",
+                "BatchMode=yes",
+                f"root@{address}",
+                remote,
+            ],
+            check=False,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return None
 
 
-def wait_for_port(address, port, seconds):
+def wait_until_ssh(address, seconds):
+    say(f"Waiting until {address} accepts SSH. A new server often needs several minutes before it can be used.")
     deadline = time.time() + seconds
     while time.time() < deadline:
-        if port_open(address, port):
+        completed = ssh_command(address, "echo gateway-ssh-ok", timeout=25)
+        if completed is not None and completed.returncode == 0 and "gateway-ssh-ok" in (completed.stdout or ""):
+            say(f"SSH to {address} is ready.")
             return True
-        time.sleep(5)
+        say(f"SSH to {address} is not ready yet.")
+        time.sleep(10)
+    return False
+
+
+def singbox_active(address):
+    completed = ssh_command(address, "systemctl is-active sing-box", timeout=25)
+    return completed is not None and completed.returncode == 0 and (completed.stdout or "").strip() == "active"
+
+
+def setup_log(address):
+    completed = ssh_command(address, "tail -n 20 /var/log/gateway-init.log 2>/dev/null || true", timeout=25)
+    if completed is None:
+        return ""
+    return completed.stdout or ""
+
+
+def wait_until_tunnel(address, seconds):
+    say(f"Waiting until the tunnel service is running on {address}.")
+    deadline = time.time() + seconds
+    last = ""
+    while time.time() < deadline:
+        if singbox_active(address):
+            say(f"Tunnel service is active on {address}.")
+            return True
+        log = setup_log(address).strip().splitlines()
+        summary = log[-1] if log else "setup has not written a log yet"
+        if summary != last:
+            say(f"VPS setup: {summary}")
+            last = summary
+        time.sleep(10)
     return False
 
 
@@ -956,28 +1007,41 @@ def require_tunnel(address, script, state, settings, created):
         "oxylabs": "The VPS sends phone traffic through Oxylabs and does not connect to NordVPN.",
         "direct": "The VPS opens the tunnel without NordVPN or Oxylabs.",
     }
-    if created:
-        say(f"Waiting for first-boot setup on {address}. {notes[settings['vps_exit']]}")
-        if wait_for_port(address, 443, 900):
-            state["deployed"] = current
-            save_state(state)
-            return
-    elif state.get("deployed") == current:
-        say(f"Waiting for the tunnel port on {address}.")
-        if wait_for_port(address, 443, 45):
-            return
-    else:
-        say("This VPS does not yet have the current tunnel and exit setup. Updating it over SSH.")
-    say("Port 443 is not serving this tunnel yet.")
-    if not wait_for_port(address, 22, 45):
+    if not wait_until_ssh(address, 600):
         fail(
-            "The VPS is up, but neither 443 nor SSH port 22 is reachable from the VM. "
-            "A filtered uplink often drops port 22. Use a new BITLAUNCH_SERVER_NAME so the "
-            "server can install itself on first boot, from a network that can reach the BitLaunch API."
+            f"{address} did not accept SSH within 10 minutes. BitLaunch can show an IP while the "
+            "server is still installing. Start this again in a few minutes; the same server is reused."
         )
+    say(notes[settings["vps_exit"]])
+    if state.get("deployed") == current and singbox_active(address):
+        say(f"Tunnel on {address} is already running.")
+        return
+    if created:
+        say("The server accepted SSH. Waiting for its first-boot setup to install the tunnel.")
+        deadline = time.time() + 180
+        while time.time() < deadline:
+            if singbox_active(address):
+                say(f"Tunnel service is active on {address}.")
+                state["deployed"] = current
+                save_state(state)
+                return
+            if "gateway init start" in setup_log(address):
+                say("First-boot setup is running.")
+                if not wait_until_tunnel(address, 900):
+                    fail(
+                        f"First-boot setup did not leave sing-box running on {address}. "
+                        "Check /var/log/gateway-init.log on the VPS."
+                    )
+                state["deployed"] = current
+                save_state(state)
+                return
+            time.sleep(10)
+        say("First-boot setup did not start. Sending the setup over SSH.")
+    else:
+        say("Sending the tunnel setup over SSH.")
     push_over_ssh(address, script)
-    if not wait_for_port(address, 443, 900):
-        fail(f"Setup ran, but {address}:443 is still closed. Check /var/log/gateway-init.log on the VPS.")
+    if not wait_until_tunnel(address, 900):
+        fail(f"Setup ran, but sing-box is not active on {address}. Check /var/log/gateway-init.log on the VPS.")
     state["deployed"] = current
     save_state(state)
 
