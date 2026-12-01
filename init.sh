@@ -14,6 +14,7 @@
 #   s-destroy-vps  Destroy the VPS and run docker compose down.
 #
 # With no argument, start at s0.
+#   -d  With s0 through s6, start the gateway in the background and return.
 set -euo pipefail
 
 ROOT=$(cd -- "$(dirname "$0")" && pwd)
@@ -22,7 +23,7 @@ ENV_FILE=$ROOT/.env
 
 usage() {
   cat <<'EOF'
-Usage: ./init.sh [step]
+Usage: ./init.sh [step] [-d]
 
   s0               Clear earlier gateway state, restore DNS, install NordVPN, log in, then continue.
   s1               Prepare the VM, then continue through GO.
@@ -39,18 +40,27 @@ s-cleanup does not destroy the BitLaunch VPS and does not change .env.
 s0 runs s-cleanup before logging in.
 
 No argument starts at s0. A numbered step runs from there through s6.
+-d starts the gateway in the background and returns, so the terminal can close.
 --help prints this list and does not change the VM or the VPS.
 EOF
 }
 
-step=${1:-s0}
-if [ "$#" -gt 1 ]; then
-  usage >&2
-  exit 1
-fi
-case "$step" in
-  -h|--help|help) usage; exit 0 ;;
-esac
+step=""
+detach=0
+for arg in "$@"; do
+  case "$arg" in
+    -h|--help|help) usage; exit 0 ;;
+    -d|--detach) detach=1 ;;
+    *)
+      if [ -n "$step" ]; then
+        usage >&2
+        exit 1
+      fi
+      step=$arg
+      ;;
+  esac
+done
+step=${step:-s0}
 
 if [ "$(id -u)" -ne 0 ]; then
   exec sudo -- "$0" "$@"
@@ -60,6 +70,15 @@ case "$step" in
   s0|s1|s2|s3|s4|s5|s6|s-cleanup|s-stop-vm|s-destroy-vps) ;;
   *) usage >&2; exit 1 ;;
 esac
+if [ "$detach" -eq 1 ]; then
+  case "$step" in
+    s0|s1|s2|s3|s4|s5|s6) ;;
+    *)
+      echo "-d keeps s0 through s6 running after this command returns." >&2
+      exit 1
+      ;;
+  esac
+fi
 
 read_env() {
   key=$1
@@ -327,6 +346,16 @@ run_destroy() {
   docker compose run --rm --no-deps --build gateway
 }
 
+compose_up() {
+  if [ "$detach" -eq 1 ]; then
+    docker compose up --build -d
+    echo "The gateway is running in the background. Closing this terminal leaves it running."
+    echo "Logs: docker compose logs -f gateway"
+    return 0
+  fi
+  docker compose up --build
+}
+
 case "$step" in
   s-stop-vm)
     docker compose stop
@@ -370,17 +399,17 @@ case "$step" in
     login_vm_nordvpn
     export GATEWAY_FROM=s1
     unset GATEWAY_STEP
-    docker compose up --build
+    compose_up
     ;;
   s2|s3)
     login_vm_nordvpn
     export GATEWAY_FROM=$step
     unset GATEWAY_STEP
-    docker compose up --build
+    compose_up
     ;;
   s1|s4|s5|s6)
     export GATEWAY_FROM=$step
     unset GATEWAY_STEP
-    docker compose up --build
+    compose_up
     ;;
 esac
