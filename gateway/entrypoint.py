@@ -1232,11 +1232,37 @@ def nord_already_logged_in(completed):
     return "already logged in" in nord_output(completed).lower()
 
 
+def restore_vm_nord_reachability():
+    vm_nordvpn(["set", "killswitch", "off"])
+    vm_nordvpn(["set", "dns", "off"])
+    probe = host_shell(["getent", "hosts", "api.nordvpn.com"], timeout=20)
+    if probe is not None and probe.returncode == 0 and (probe.stdout or "").strip():
+        return
+    say("The VM cannot resolve NordVPN. Restoring DNS, then restarting nordvpnd.")
+    host_shell(
+        [
+            "sh",
+            "-c",
+            "if [ -e /run/systemd/resolve/stub-resolv.conf ]; then "
+            "ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf; "
+            "systemctl restart systemd-resolved || true; "
+            "fi; "
+            "if ! getent hosts api.nordvpn.com >/dev/null 2>&1; then "
+            "printf 'nameserver 10.0.2.3\\nnameserver 8.8.8.8\\n' > /etc/resolv.conf; "
+            "fi",
+        ],
+        timeout=40,
+    )
+    host_shell(["systemctl", "restart", "nordvpnd"], timeout=60)
+    time.sleep(2)
+
+
 def connect_vm_nordvpn(settings):
     target = settings["vm_nord_target"]
     if not target:
         fail("Set VM_NORDVPN_CONNECT in .env. BitLaunch is reached through NordVPN.")
     say(f"Connecting the VM to NordVPN ({target}) for BitLaunch. Wi-Fi stays down until this disconnects.")
+    restore_vm_nord_reachability()
     started = host_shell(["systemctl", "enable", "--now", "nordvpnd"], timeout=60)
     if started is None or started.returncode != 0:
         detail = "" if started is None else (started.stderr or started.stdout or "").strip()
@@ -1285,6 +1311,7 @@ def disconnect_vm_nordvpn():
     say("Disconnecting VM NordVPN before Wi-Fi.")
     vm_nordvpn(["set", "autoconnect", "off"], timeout=30)
     vm_nordvpn(["set", "killswitch", "off"], timeout=30)
+    vm_nordvpn(["set", "dns", "off"], timeout=30)
     vm_nordvpn(["disconnect"], timeout=60)
     if vm_nordvpn_connected():
         fail("NordVPN is still connected on the VM. Wi-Fi will not start while that uplink is inside NordVPN.")
@@ -1616,14 +1643,29 @@ def wait_for_interface(name, process, seconds=20):
     fail(f"{name} did not appear.")
 
 
-def prove_tunnel(interface):
+def tcp_reachable(host, port, seconds=8):
+    try:
+        with socket.create_connection((host, int(port)), seconds):
+            return ""
+    except OSError as exc:
+        return str(exc)
+
+
+def prove_tunnel(address):
     say("s5: checking that the VM and the VPS exchange packets.")
+    blocked = tcp_reachable(address, 443)
+    if blocked:
+        fail(
+            "s5: the VM cannot open TCP to "
+            f"{address}:443 after NordVPN disconnects. {blocked}. "
+            "The tunnel has no path to the VPS on the normal uplink."
+        )
     completed = run(
         [
             "curl",
             "-4",
             "--interface",
-            interface,
+            LAN_IP,
             "--max-time",
             "25",
             "-o",
@@ -1783,7 +1825,7 @@ def main():
 
         def on_ready():
             if begin <= step_index("s5"):
-                prove_tunnel(interface)
+                prove_tunnel(address)
             say("s6: tunnel is up.")
             say(summary)
 

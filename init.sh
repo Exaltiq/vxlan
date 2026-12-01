@@ -2,7 +2,7 @@
 # Prepare this Ubuntu VM and run the phone gateway one step at a time.
 # Run from the cloned repository: sudo ./init.sh [step]
 #
-#   s0  Clear earlier gateway state, install NordVPN, and log in. Continues through s6.
+#   s0  Clear earlier gateway state, restore DNS, install NordVPN, and log in. Continues through s6.
 #   s1  Prepare the VM for the tunnel. Continues through s6.
 #   s2  Connect NordVPN, create the VPS, and wait until it is up. Continues through s6.
 #   s3  Connect NordVPN and configure the VPS over SSH. Continues through s6.
@@ -24,7 +24,7 @@ usage() {
   cat <<'EOF'
 Usage: ./init.sh [step]
 
-  s0               Clear earlier gateway state, install NordVPN, log in, then continue.
+  s0               Clear earlier gateway state, restore DNS, install NordVPN, log in, then continue.
   s1               Prepare the VM, then continue through GO.
   s2               Connect NordVPN, create the VPS or replace a deleted one, then continue.
   s3               Connect NordVPN, configure the VPS over SSH, then continue.
@@ -118,12 +118,13 @@ install_vm_nordvpn() {
 
 login_vm_nordvpn() {
   install_vm_nordvpn
-  nordvpn set killswitch off >/dev/null 2>&1 || true
-  nordvpn set autoconnect off >/dev/null 2>&1 || true
+  restore_vm_nord_reachability
   if nordvpn account >/dev/null 2>&1; then
     echo "s0: NordVPN is already logged in."
     return 0
   fi
+  echo "s0: NordVPN could not load the account. Refreshing the saved login."
+  nordvpn logout --persist-token >/dev/null 2>&1 || true
   token=$(read_env NORDVPN_TOKEN)
   if [ -z "$token" ]; then
     echo "Set NORDVPN_TOKEN in .env before s0." >&2
@@ -146,12 +147,58 @@ login_vm_nordvpn() {
   exit 1
 }
 
+restore_vm_dns() {
+  if getent hosts api.nordvpn.com >/dev/null 2>&1; then
+    return 0
+  fi
+  echo "s0: restoring DNS."
+  if [ -e /run/systemd/resolve/stub-resolv.conf ]; then
+    ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
+    systemctl restart systemd-resolved >/dev/null 2>&1 || true
+  fi
+  if ! getent hosts api.nordvpn.com >/dev/null 2>&1; then
+    printf 'nameserver 10.0.2.3\nnameserver 8.8.8.8\n' > /etc/resolv.conf
+  fi
+}
+
+nord_api_reachable() {
+  local code
+  code=$(curl -4 --max-time 15 -sS -o /dev/null -w '%{http_code}' https://api.nordvpn.com 2>/dev/null || true)
+  [ -n "$code" ] && [ "$code" != "000" ]
+}
+
+restore_vm_nord_reachability() {
+  nordvpn set killswitch off >/dev/null 2>&1 || true
+  nordvpn set firewall off >/dev/null 2>&1 || true
+  nordvpn set dns off >/dev/null 2>&1 || true
+  restore_vm_dns
+  if nord_api_reachable; then
+    echo "s0: NordVPN account service is reachable."
+    return 0
+  fi
+  echo "s0: NordVPN's firewall is still blocking the account service. Clearing it."
+  nft flush ruleset >/dev/null 2>&1 || true
+  iptables -F >/dev/null 2>&1 || true
+  iptables -P INPUT ACCEPT >/dev/null 2>&1 || true
+  iptables -P FORWARD ACCEPT >/dev/null 2>&1 || true
+  iptables -P OUTPUT ACCEPT >/dev/null 2>&1 || true
+  restore_vm_dns
+  systemctl restart nordvpnd >/dev/null 2>&1 || true
+  sleep 2
+  if ! nord_api_reachable; then
+    echo "s0: the VM cannot reach https://api.nordvpn.com. Check that the VirtualBox NAT route is 10.0.2.2." >&2
+    return 1
+  fi
+  echo "s0: NordVPN account service is reachable."
+}
+
 connect_host_nord() {
   target=$(read_env VM_NORDVPN_CONNECT)
   if [ -z "$target" ]; then
     echo "Set VM_NORDVPN_CONNECT in .env. BitLaunch is reached through NordVPN." >&2
     exit 1
   fi
+  restore_vm_nord_reachability
   nordvpn set killswitch off >/dev/null 2>&1 || true
   nordvpn set autoconnect off >/dev/null 2>&1 || true
   local attempt slot protocol
@@ -217,6 +264,9 @@ cleanup_vm() {
     ip link set "$dev" down 2>/dev/null || true
   done < <(ip -o -4 addr show 2>/dev/null | awk '$4 ~ /^10\.200\.0\.1\// {print $2}')
   disconnect_host_nord
+  if command -v nordvpn >/dev/null 2>&1; then
+    restore_vm_nord_reachability
+  fi
   echo "s-cleanup: the VM gateway state is cleared. .env and the BitLaunch VPS were left in place."
 }
 
@@ -226,6 +276,7 @@ disconnect_host_nord() {
   fi
   nordvpn set autoconnect off >/dev/null 2>&1 || true
   nordvpn set killswitch off >/dev/null 2>&1 || true
+  nordvpn set dns off >/dev/null 2>&1 || true
   nordvpn disconnect >/dev/null 2>&1 || true
   if nordvpn status 2>/dev/null | grep -q "Status: Connected"; then
     echo "NordVPN is still connected." >&2
