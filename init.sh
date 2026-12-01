@@ -130,7 +130,20 @@ login_vm_nordvpn() {
     exit 1
   fi
   echo "s0: logging in to NordVPN."
-  nordvpn login --token "$token"
+  set +e
+  login_output=$(nordvpn login --token "$token" 2>&1)
+  login_status=$?
+  set -e
+  printf '%s\n' "$login_output"
+  if [ "$login_status" -eq 0 ]; then
+    return 0
+  fi
+  if printf '%s' "$login_output" | grep -qi "already logged in"; then
+    echo "s0: NordVPN is already logged in."
+    return 0
+  fi
+  echo "s0: NordVPN login failed." >&2
+  exit 1
 }
 
 connect_host_nord() {
