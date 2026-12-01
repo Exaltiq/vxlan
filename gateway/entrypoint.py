@@ -92,9 +92,8 @@ def load_settings():
         fail("VM_NORDVPN_CONNECT must be a single line.")
     if vm_nord_target and not all(ch.isalnum() or ch in " _-" for ch in vm_nord_target):
         fail("VM_NORDVPN_CONNECT must be a country or server name, such as Netherlands or uk715.")
-    if vm_tunnel and not vm_nord_target:
-        fail("Set VM_NORDVPN_CONNECT in .env, or set VM_NEED_TUNNEL=false.")
     vps_exit, oxylabs, nord_token = select_vps_exit()
+    dns = parse_dns(env("WIFI_DNS", "8.8.8.8") or "8.8.8.8")
     if vm_tunnel and not nord_token:
         fail("VM_NEED_TUNNEL needs NORDVPN_TOKEN in .env.")
     return {
@@ -114,7 +113,24 @@ def load_settings():
         "vm_nord_target": vm_nord_target,
         "vps_exit": vps_exit,
         "oxylabs": oxylabs,
+        "dns": dns,
     }
+
+
+def ipv4_address(value):
+    parts = value.split(".")
+    if len(parts) != 4 or any(not part.isdigit() or int(part) > 255 for part in parts):
+        return False
+    return True
+
+
+def parse_dns(raw):
+    addresses = [part.strip() for part in raw.split(",") if part.strip()]
+    if not addresses or len(addresses) > 2 or any(not ipv4_address(item) for item in addresses):
+        fail("WIFI_DNS must be one or two IPv4 addresses, separated by a comma. Example: 8.8.8.8,8.8.4.4")
+    if len(addresses) == 2 and addresses[0] == addresses[1]:
+        fail("WIFI_DNS addresses must be different.")
+    return addresses
 
 
 def env_enabled(name, default=True):
@@ -455,15 +471,23 @@ def reality_server_config(state, sni, oxylabs=None):
     return config
 
 
-def reality_client_config(state, sni, address):
+def reality_client_config(state, sni, address, dns):
+    servers = []
+    for index, address_dns in enumerate(dns):
+        servers.append(
+            {
+                "type": "udp",
+                "tag": f"dns{index}",
+                "server": address_dns,
+                "server_port": 53,
+                "detour": "proxy",
+            }
+        )
     return {
         "log": {"level": "info", "timestamp": True},
         "dns": {
-            "servers": [
-                {"type": "udp", "tag": "cloudflare", "server": "1.1.1.1", "server_port": 53, "detour": "proxy"},
-                {"type": "udp", "tag": "google", "server": "8.8.8.8", "server_port": 53, "detour": "proxy"},
-            ],
-            "final": "cloudflare",
+            "servers": servers,
+            "final": "dns0",
             "strategy": "ipv4_only",
         },
         "inbounds": [
@@ -1200,6 +1224,8 @@ def vm_nordvpn_connected():
 
 def connect_vm_nordvpn(settings):
     target = settings["vm_nord_target"]
+    if not target:
+        fail("Set VM_NORDVPN_CONNECT in .env. BitLaunch is reached through NordVPN.")
     say(f"Connecting the VM to NordVPN ({target}) for BitLaunch. Wi-Fi stays down until this disconnects.")
     started = host_shell(["systemctl", "enable", "--now", "nordvpnd"], timeout=60)
     if started is None or started.returncode != 0:
@@ -1252,41 +1278,7 @@ def disconnect_vm_nordvpn():
         fail("NordVPN is still connected on the VM. Wi-Fi will not start while that uplink is inside NordVPN.")
 
 
-def use_saved_vps(state, script, settings):
-    address = state.get("address") or ""
-    if not address or not state.get("private_key") or not state.get("public_key"):
-        return ""
-    say(
-        f"BitLaunch API is not usable from this network. "
-        f"Using the saved VPS {address}. A new server can only be created from a network that reaches the API."
-    )
-    require_tunnel(address, script, state, settings, False)
-    return address
-
-
-def ensure_server(settings, state):
-    if (
-        state.get("address")
-        and state.get("private_key")
-        and state.get("public_key")
-        and state.get("uuid")
-        and state.get("deployed") == deployment_id(state, settings)
-    ):
-        say(f"Saved VPS {state['address']} already has this tunnel. Starting Wi-Fi without contacting BitLaunch.")
-        if settings["vm_tunnel"]:
-            disconnect_vm_nordvpn()
-        return state["address"]
-    if settings["vm_tunnel"]:
-        connect_vm_nordvpn(settings)
-    try:
-        return provision_server(settings, state)
-    finally:
-        if settings["vm_tunnel"]:
-            disconnect_vm_nordvpn()
-
-
-def provision_server(settings, state):
-    token = settings["token"]
+def exit_script(settings, state):
     oxylabs = settings["oxylabs"] if settings["vps_exit"] == "oxylabs" else None
     if settings["vps_exit"] == "oxylabs":
         say(f"VPS exit: Oxylabs {oxylabs['host']}:{oxylabs['port']}.")
@@ -1294,34 +1286,88 @@ def provision_server(settings, state):
         say(f"VPS exit: NordVPN ({settings['nord_target'] or 'a recommended server'}).")
     else:
         say("VPS exit: direct. NordVPN and Oxylabs stay off on the VPS.")
-    script = install_script(
+    return install_script(
         reality_server_config(state, settings["sni"], oxylabs),
         settings["vps_exit"],
         settings["nord_token"],
         settings["nord_target"],
     )
+
+
+def acquire_vps(settings, state):
+    say("s2: creating the VPS and waiting until it is up.")
+    token = settings["token"]
+    script = exit_script(settings, state)
     try:
         api(token, "GET", "/ssh-keys")
     except ApiError as error:
-        saved = use_saved_vps(state, script, settings)
-        if saved:
-            return saved
-        fail(f"BitLaunch GET /ssh-keys returned {error.status}: {error.detail}")
+        fail(
+            "BitLaunch is not reachable, so no VPS was created. "
+            f"GET /ssh-keys returned {error.status}: {error.detail}"
+        )
     ensure_ssh_key(token, state, settings["server_name"])
     server = find_server(token, settings, state)
     if server is None:
         server_id = create_server(token, settings, state, script)
+        state["fresh_server"] = True
     else:
         server_id = server.get("id") or state["server_id"]
         state["server_id"] = server_id
+        state["fresh_server"] = False
         save_state(state)
         say(f"Reusing VPS {server_id} ({settings['server_name']}).")
     address, live = wait_until_ready(token, server_id)
     state["address"] = address
     state["region_name"] = live.get("region") or state.get("region_name") or live.get("regionID")
     save_state(state)
-    require_tunnel(address, script, state, settings, server is None)
+    say(f"s2: VPS {address} is up.")
     return address
+
+
+def configure_vps(settings, state):
+    address = state.get("address") or ""
+    if not address or not state.get("private_key") or not state.get("uuid"):
+        fail("There is no VPS address to configure. Run ./init.sh s2.")
+    say(f"s3: configuring {address} over SSH.")
+    script = exit_script(settings, state)
+    require_tunnel(address, script, state, settings, bool(state.get("fresh_server")))
+    state["fresh_server"] = False
+    save_state(state)
+    say(f"s3: {address} is ready for the tunnel.")
+    return address
+
+
+def destroy_vps():
+    settings = load_settings()
+    state = load_state()
+    token = settings["token"]
+    server_id = str(state.get("server_id") or "")
+    if not server_id:
+        try:
+            servers = list_servers(token)
+        except SystemExit:
+            raise
+        for candidate in servers:
+            if candidate.get("name") == settings["server_name"]:
+                server_id = str(candidate.get("id") or "")
+                break
+    if not server_id:
+        say("No BitLaunch VPS is recorded. Nothing was destroyed.")
+    else:
+        say(f"Destroying BitLaunch VPS {server_id}.")
+        try:
+            api(token, "DELETE", f"/servers/{server_id}")
+        except ApiError as error:
+            if not server_is_gone(error):
+                fail(f"BitLaunch DELETE /servers/{server_id} returned {error.status}: {error.detail}")
+            say(f"VPS {server_id} was already gone.")
+        else:
+            say(f"BitLaunch destroyed VPS {server_id}.")
+    state["server_id"] = ""
+    state["address"] = ""
+    state["deployed"] = ""
+    state["fresh_server"] = False
+    save_state(state)
 
 
 def default_interface():
@@ -1412,7 +1458,7 @@ def write_hostapd(interface, settings):
     return path
 
 
-def write_dnsmasq(interface):
+def write_dnsmasq(interface, dns):
     config = "\n".join(
         [
             f"interface={interface}",
@@ -1420,7 +1466,7 @@ def write_dnsmasq(interface):
             "except-interface=lo",
             "dhcp-range=10.200.0.50,10.200.0.150,255.255.255.0,12h",
             f"dhcp-option=option:router,{LAN_IP}",
-            "dhcp-option=option:dns-server,1.1.1.1",
+            f"dhcp-option=option:dns-server,{','.join(dns)}",
             "dhcp-option=option:mtu,1280",
             "port=0",
             "dhcp-authoritative",
@@ -1558,7 +1604,39 @@ def wait_for_interface(name, process, seconds=20):
     fail(f"{name} did not appear.")
 
 
-def supervise(interface, client_config, hostapd_config, dnsmasq_config, summary):
+def prove_tunnel(interface):
+    say("s5: checking that the VM and the VPS exchange packets.")
+    completed = run(
+        [
+            "curl",
+            "-4",
+            "--interface",
+            interface,
+            "--max-time",
+            "25",
+            "-o",
+            "/dev/null",
+            "-sS",
+            "-w",
+            "%{http_code}",
+            "https://example.com/",
+        ],
+        check=False,
+        timeout=40,
+    )
+    code = (completed.stdout or "").strip()
+    detail = (completed.stderr or "").strip()
+    if completed.returncode == 0 and code.isdigit() and 200 <= int(code) < 400:
+        say(f"s5: the tunnel exchanged packets. The probe returned HTTP {code}.")
+        return
+    fail(
+        "s5: the VM and VPS did not exchange packets. "
+        f"The probe returned {code or 'no status'}."
+        + (f" {detail}" if detail else "")
+    )
+
+
+def supervise(interface, client_config, hostapd_config, dnsmasq_config, on_ready):
     sing = spawn(["sing-box", "run", "-c", str(client_config)])
     wait_for_interface("gw0", sing)
     open_route()
@@ -1572,7 +1650,7 @@ def supervise(interface, client_config, hostapd_config, dnsmasq_config, summary)
     time.sleep(1)
     if dnsmasq.poll() is not None:
         fail("dnsmasq exited. Another DHCP server may already be bound to the adapter.")
-    say(summary)
+    on_ready()
     failures = 0
     healthy = 0
     while True:
@@ -1605,59 +1683,113 @@ def supervise(interface, client_config, hostapd_config, dnsmasq_config, summary)
         time.sleep(2)
 
 
-def main():
-    if hasattr(os, "geteuid") and os.geteuid() != 0:
-        fail("Run this container as root so it can configure the adapter and routing.")
-    settings = load_settings()
-    RUN_DIR.mkdir(parents=True, exist_ok=True)
+def step_index(name):
+    order = ["s1", "s2", "s3", "s4", "s5", "s6"]
+    if name not in order:
+        fail("Unknown step. Use s0, s1, s2, s3, s4, s5, s6, s-stop-vm, or s-destroy-vps.")
+    return order.index(name)
+
+
+def prepare_vm(settings):
     interface = choose_interface(settings["wifi_interface"])
     if not supports_ap(interface):
         fail(f"{interface} has no AP mode in this VM. The kernel driver is missing or the adapter cannot host an access point.")
-    say(f"USB access point interface: {interface}")
+    say(f"s1: USB access point interface is {interface}.")
     run(["rfkill", "unblock", "all"], check=False)
+    return interface
+
+
+def saved_address(state):
+    address = state.get("address") or ""
+    if not address or not state.get("private_key") or not state.get("uuid"):
+        fail("There is no saved VPS. Run ./init.sh s2 before starting the tunnel.")
+    return address
+
+
+def main():
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        fail("Run this container as root so it can configure the adapter and routing.")
+    if env("GATEWAY_STEP").lower() in {"destroy", "s-destroy-vps"}:
+        destroy_vps()
+        return
+    start = env("GATEWAY_FROM", "s1").lower() or "s1"
+    if start == "s0":
+        start = "s1"
+    begin = step_index(start)
+    settings = load_settings()
+    RUN_DIR.mkdir(parents=True, exist_ok=True)
     state = ensure_identity(load_state(), settings["sni"])
-    address = ensure_server(settings, state)
-    client = reality_client_config(state, settings["sni"], address)
-    client_path = RUN_DIR / "client.json"
-    client_path.write_text(json.dumps(client, indent=2) + "\n")
-    os.chmod(client_path, 0o600)
-    checked = run(["sing-box", "check", "-c", str(client_path)], check=False)
-    if checked.returncode != 0:
-        fail("Local tunnel config is invalid.\n" + (checked.stderr or checked.stdout or ""))
-    install_firewall(interface)
-    hostapd_config = write_hostapd(interface, settings)
-    dnsmasq_config = write_dnsmasq(interface)
-    region = state.get("region_name") or state.get("region_id") or settings["region_query"]
-    summary = "\n".join(
-        [
-            "",
-            "GO",
-            f"Wi-Fi name: {settings['ssid']}",
-            "Wi-Fi password: value of WIFI_PASSWORD in .env",
-            f"VPS address: {address}",
-            f"Region: {region}",
-            {
-                "nordvpn": "A phone that joins this Wi-Fi reaches the internet from the VPS NordVPN exit.",
-                "oxylabs": "A phone that joins this Wi-Fi reaches the internet from the VPS Oxylabs exit.",
-                "direct": "A phone that joins this Wi-Fi reaches the internet from the VPS address.",
-            }[settings["vps_exit"]],
-            "The phone tunnel uses the VM's normal uplink.",
-            "",
-        ]
-    )
-    stopping = {"interface": interface}
-
-    def handle_stop(signum, _frame):
-        say("Stopping.")
-        cleanup(stopping["interface"])
-        raise SystemExit(0)
-
-    signal.signal(signal.SIGTERM, handle_stop)
-    signal.signal(signal.SIGINT, handle_stop)
+    interface = prepare_vm(settings)
+    if begin <= step_index("s1"):
+        say("s1: the VM is ready for tunneling.")
+    nord_held = False
+    data_plane = False
     try:
-        supervise(interface, client_path, hostapd_config, dnsmasq_config, summary)
+        if begin <= step_index("s3"):
+            connect_vm_nordvpn(settings)
+            nord_held = True
+        if begin <= step_index("s2"):
+            acquire_vps(settings, state)
+        elif begin <= step_index("s3"):
+            saved_address(state)
+        if begin <= step_index("s3"):
+            configure_vps(settings, state)
+        disconnect_vm_nordvpn()
+        nord_held = False
+        address = saved_address(state)
+        say("s4: NordVPN is disconnected. Starting the tunnel.")
+        client = reality_client_config(state, settings["sni"], address, settings["dns"])
+        client_path = RUN_DIR / "client.json"
+        client_path.write_text(json.dumps(client, indent=2) + "\n")
+        os.chmod(client_path, 0o600)
+        checked = run(["sing-box", "check", "-c", str(client_path)], check=False)
+        if checked.returncode != 0:
+            fail("Local tunnel config is invalid.\n" + (checked.stderr or checked.stdout or ""))
+        data_plane = True
+        install_firewall(interface)
+        hostapd_config = write_hostapd(interface, settings)
+        dnsmasq_config = write_dnsmasq(interface, settings["dns"])
+        region = state.get("region_name") or state.get("region_id") or settings["region_query"]
+        summary = "\n".join(
+            [
+                "",
+                "GO",
+                f"Wi-Fi name: {settings['ssid']}",
+                "Wi-Fi password: value of WIFI_PASSWORD in .env",
+                f"DNS: {', '.join(settings['dns'])}",
+                f"VPS address: {address}",
+                f"Region: {region}",
+                {
+                    "nordvpn": "A phone that joins this Wi-Fi reaches the internet from the VPS NordVPN exit.",
+                    "oxylabs": "A phone that joins this Wi-Fi reaches the internet from the VPS Oxylabs exit.",
+                    "direct": "A phone that joins this Wi-Fi reaches the internet from the VPS address.",
+                }[settings["vps_exit"]],
+                "The phone tunnel uses the VM's normal uplink.",
+                "",
+            ]
+        )
+
+        def on_ready():
+            if begin <= step_index("s5"):
+                prove_tunnel(interface)
+            say("s6: tunnel is up.")
+            say(summary)
+
+        stopping = {"interface": interface}
+
+        def handle_stop(signum, _frame):
+            say("Stopping.")
+            cleanup(stopping["interface"])
+            raise SystemExit(0)
+
+        signal.signal(signal.SIGTERM, handle_stop)
+        signal.signal(signal.SIGINT, handle_stop)
+        supervise(interface, client_path, hostapd_config, dnsmasq_config, on_ready)
     finally:
-        cleanup(interface)
+        if nord_held:
+            disconnect_vm_nordvpn()
+        if data_plane:
+            cleanup(interface)
 
 
 if __name__ == "__main__":

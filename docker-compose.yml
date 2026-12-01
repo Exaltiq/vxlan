@@ -7,6 +7,9 @@ services:
     privileged: true
     env_file:
       - .env
+    environment:
+      GATEWAY_FROM: ${GATEWAY_FROM:-s1}
+      GATEWAY_STEP: ${GATEWAY_STEP:-}
     volumes:
       - gateway-state:/var/lib/gateway
     restart: unless-stopped
