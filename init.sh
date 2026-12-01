@@ -161,35 +161,11 @@ restore_vm_dns() {
   fi
 }
 
-nord_api_reachable() {
-  local code
-  code=$(curl -4 --max-time 15 -sS -o /dev/null -w '%{http_code}' https://api.nordvpn.com 2>/dev/null || true)
-  [ -n "$code" ] && [ "$code" != "000" ]
-}
-
 restore_vm_nord_reachability() {
   nordvpn set killswitch off >/dev/null 2>&1 || true
   nordvpn set firewall off >/dev/null 2>&1 || true
   nordvpn set dns off >/dev/null 2>&1 || true
   restore_vm_dns
-  if nord_api_reachable; then
-    echo "s0: NordVPN account service is reachable."
-    return 0
-  fi
-  echo "s0: NordVPN's firewall is still blocking the account service. Clearing it."
-  nft flush ruleset >/dev/null 2>&1 || true
-  iptables -F >/dev/null 2>&1 || true
-  iptables -P INPUT ACCEPT >/dev/null 2>&1 || true
-  iptables -P FORWARD ACCEPT >/dev/null 2>&1 || true
-  iptables -P OUTPUT ACCEPT >/dev/null 2>&1 || true
-  restore_vm_dns
-  systemctl restart nordvpnd >/dev/null 2>&1 || true
-  sleep 2
-  if ! nord_api_reachable; then
-    echo "s0: the VM cannot reach https://api.nordvpn.com. Check that the VirtualBox NAT route is 10.0.2.2." >&2
-    return 1
-  fi
-  echo "s0: NordVPN account service is reachable."
 }
 
 connect_host_nord() {
