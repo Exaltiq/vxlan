@@ -1222,6 +1222,16 @@ def vm_nordvpn_connected():
     return "Status: Connected" in (completed.stdout or "")
 
 
+def nord_output(completed):
+    if completed is None:
+        return ""
+    return f"{completed.stdout or ''}\n{completed.stderr or ''}"
+
+
+def nord_already_logged_in(completed):
+    return "already logged in" in nord_output(completed).lower()
+
+
 def connect_vm_nordvpn(settings):
     target = settings["vm_nord_target"]
     if not target:
@@ -1240,8 +1250,10 @@ def connect_vm_nordvpn(settings):
     account = vm_nordvpn(["account"], timeout=30)
     if account is None or account.returncode != 0:
         logged_in = vm_nordvpn(["login", "--token", settings["nord_token"]], timeout=60)
-        if logged_in is None or logged_in.returncode != 0:
-            detail = "" if logged_in is None else (logged_in.stderr or logged_in.stdout or "").strip()
+        if nord_already_logged_in(logged_in):
+            say("NordVPN is already logged in.")
+        elif logged_in is None or logged_in.returncode != 0:
+            detail = nord_output(logged_in).strip()
             fail("NordVPN rejected NORDVPN_TOKEN on the VM.\n" + detail)
     protocols = ("nordwhisper", "openvpn_tcp", "openvpn_udp")
     for attempt in range(1, 21):
