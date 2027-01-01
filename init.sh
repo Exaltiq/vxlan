@@ -308,6 +308,12 @@ cleanup_vm() {
   while ip rule del from 10.200.0.0/24 lookup 100 2>/dev/null; do
     :
   done
+  # LAN bypass rules (priority 90) added by install_firewall.
+  for net in 192.168.0.0/16 10.0.0.0/8 172.16.0.0/12 100.64.0.0/10 169.254.0.0/16; do
+    while ip rule del from 10.200.0.0/24 to "$net" lookup main priority 90 2>/dev/null; do
+      :
+    done
+  done
   ip route flush table 100 2>/dev/null || true
   drop_chain iptables filter GATEWAY FORWARD
   drop_chain iptables mangle GATEWAY_MSS FORWARD

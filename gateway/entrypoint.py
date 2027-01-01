@@ -29,7 +29,10 @@ SING_BOX_VERSION = "1.14.6"
 # No multiplex: h2mux shared one HTTP/2 connection across all phone traffic,
 # so a single drop killed every stream (Cursor's long-lived socket included).
 # Each app now gets its own VLESS connection, so failures stay local.
-TUNNEL_REVISION = "nomux-dns-udp"
+# Private/CGNAT destinations bypass the tunnel: the modem (192.168.0.1) and
+# LAN devices are only reachable on the local network, and sending them to
+# the VPS made every retry burn a full dial timeout.
+TUNNEL_REVISION = "nomux-lan-bypass"
 HOST_NAMES = {0: "DigitalOcean", 1: "Vultr", 2: "Linode", 4: "BitLaunch"}
 PENDING = {"", "launching", "pending", "provisioning", "creating", "new", "installing", "starting"}
 CHILDREN = []
@@ -569,6 +572,14 @@ def reality_client_config(state, sni, address, dns):
         ],
         "outbounds": [
             {
+                # Safety net for private destinations that still reach the
+                # tun: go out the VM's normal uplink, never the VPS.
+                # sing-box 1.14 requires a domain resolver on outbounds.
+                "type": "direct",
+                "tag": "direct",
+                "domain_resolver": "dns0",
+            },
+            {
                 "type": "vless",
                 "tag": "proxy",
                 "server": address,
@@ -591,6 +602,19 @@ def reality_client_config(state, sni, address, dns):
             "rules": [
                 {"action": "sniff"},
                 {"protocol": "dns", "action": "hijack-dns"},
+                # Modem, LAN devices, VPN subnets and CGNAT are only reachable
+                # on the local network. Never tunnel them to the VPS.
+                {
+                    "ip_cidr": [
+                        "10.0.0.0/8",
+                        "172.16.0.0/12",
+                        "192.168.0.0/16",
+                        "100.64.0.0/10",
+                        "127.0.0.0/8",
+                        "169.254.0.0/16",
+                    ],
+                    "outbound": "direct",
+                },
             ],
             "final": "proxy",
             "auto_detect_interface": True,
@@ -1719,6 +1743,11 @@ def install_firewall(interface):
     run(["sysctl", "-w", "net.ipv4.ip_forward=1"])
     run(["sysctl", "-w", f"net.ipv6.conf.{interface}.disable_ipv6=1"], check=False)
     delete_rules()
+    # LAN/private destinations (modem 192.168.0.1, other LAN hosts) go out the
+    # normal uplink, never the tunnel: the VPS cannot reach them, and every
+    # attempt burned a full dial timeout. Priority 90 beats the tunnel rule.
+    for network in ("192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12", "100.64.0.0/10", "169.254.0.0/16"):
+        run(["ip", "rule", "add", "from", LAN_CIDR, "to", network, "lookup", "main", "priority", "90"])
     run(["ip", "rule", "add", "from", LAN_CIDR, "lookup", TABLE, "priority", "100"])
     run(["ip", "route", "replace", "blackhole", "default", "table", TABLE])
     ensure_chain("iptables", "filter", "GATEWAY", "FORWARD")
@@ -1803,6 +1832,11 @@ def cleanup(interface):
     stop_children()
     close_route()
     delete_rules()
+    for network in ("192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12", "100.64.0.0/10", "169.254.0.0/16"):
+        while True:
+            completed = run(["ip", "rule", "del", "from", LAN_CIDR, "to", network, "lookup", "main", "priority", "90"], check=False)
+            if completed.returncode != 0:
+                break
     for command, table, chain, parent in (
         ("iptables", "filter", "GATEWAY", "FORWARD"),
         ("iptables", "mangle", "GATEWAY_MSS", "FORWARD"),
