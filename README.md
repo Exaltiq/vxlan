@@ -59,6 +59,18 @@ A phone joins the Wi-Fi. The VM sends that traffic through the Reality tunnel ov
 
 When the VPS itself uses NordVPN, it keeps a separate route for packets from its public address. SSH and the tunnel port stay on that address, while connections the VPS opens itself follow the NordVPN default route. Reverse-path filtering is set to loose, because a strict check drops packets that arrive on the public interface once the default route has moved to NordLynx. Ports 22 and 443 are allowlisted so the NordVPN firewall does not close them.
 
+## Use your own VPS instead of BitLaunch
+
+Create an Ubuntu 22.04/24.04 VPS yourself (DigitalOcean, Hetzner, Vultr, …) and give its address. The gateway then only connects to that ready server over SSH — no `app.bitlaunch.io` call, no server is created, and `s-stop-vm` / `s-destroy-vps` never destroy it:
+
+```bash
+sudo ./init.sh s2 --vps-ip 203.0.113.10 --vps-password 'your-password' -d
+# or, with a key already on this VM:
+sudo ./init.sh s2 --vps-ip 203.0.113.10 --vps-key /home/user/id_ed25519 -d
+```
+
+`--vps-user` (default `root`) and `--vps-port` (default `22`) are optional. The flags are saved to `.env` as `VPS_MODE=external`, `VPS_IP`, and `VPS_SSH_*`, so later steps and restarts keep using the same VPS; remove `VPS_IP` from `.env` to return to BitLaunch. In this mode `s2` only records the address and `s3` pushes the same sing-box setup over SSH. `BITLAUNCH_TOKEN` / `BITLAUNCH_REGION` are not required. `VM_NEED_TUNNEL=true` still makes the VM connect to NordVPN for `s2`/`s3`; leave it `false` and the VM goes straight to the VPS on its normal uplink. Requirements: SSH access to the VPS (password or key), `systemd`, and ports 22 and 443 open.
+
 The first start spends BitLaunch balance and waits until the new server has an address. Later starts reuse `BITLAUNCH_SERVER_NAME`. Change that name when you want a second server. The tunnel keys live in the `gateway-state` volume; removing that volume makes an existing VPS unusable until it is rebuilt.
 
 When the log prints `GO`, join the printed Wi-Fi name from the phone and use `WIFI_PASSWORD`.

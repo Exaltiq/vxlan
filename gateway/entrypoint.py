@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Phone Wi-Fi gateway. Client traffic leaves through a BitLaunch VPS, then NordVPN."""
+"""Phone Wi-Fi gateway. Client traffic leaves through a VPS, then NordVPN.
+
+The VPS is either created by BitLaunch (the default) or supplied by the user
+(VPS_MODE=external / VPS_IP). In external mode no BitLaunch API call is made:
+the gateway only connects to the ready VPS over SSH and installs the tunnel.
+"""
 
 import hashlib
 import http.client
@@ -65,6 +70,49 @@ def require_env(name):
     return value
 
 
+def load_vps_mode():
+    """Return (mode, external) where mode is 'bitlaunch' or 'external'.
+
+    External mode is selected by VPS_MODE=external or by setting VPS_IP (as
+    ./init.sh --vps-ip does). It never touches the BitLaunch API.
+    """
+    mode = env("VPS_MODE", "bitlaunch").lower()
+    if mode not in {"bitlaunch", "external"}:
+        fail("VPS_MODE must be 'bitlaunch' or 'external'.")
+    if env("VPS_IP"):
+        mode = "external"
+    if mode == "bitlaunch":
+        return mode, None
+    address = require_env("VPS_IP")
+    if not ipv4_address(address):
+        fail(f"VPS_IP={address!r} is not an IPv4 address, such as 203.0.113.10.")
+    user = env("VPS_SSH_USER", "root") or "root"
+    if any(ch.isspace() or ch in "@:" for ch in user):
+        fail("VPS_SSH_USER must be a single SSH user name, such as root.")
+    port_text = env("VPS_SSH_PORT", "22") or "22"
+    try:
+        port = int(port_text)
+    except ValueError:
+        fail("VPS_SSH_PORT must be a number.")
+    if port < 1 or port > 65535:
+        fail("VPS_SSH_PORT must be from 1 to 65535.")
+    ssh_key = env("VPS_SSH_KEY")
+    ssh_password = env("VPS_SSH_PASSWORD")
+    if ssh_key and not Path(ssh_key).is_file():
+        fail(f"VPS_SSH_KEY={ssh_key!r} does not exist on the VM.")
+    if any(ord(ch) < 32 for ch in ssh_password):
+        fail("VPS_SSH_PASSWORD must be a single line.")
+    if not ssh_key and not ssh_password:
+        fail("External VPS mode needs SSH access: set VPS_SSH_KEY or VPS_SSH_PASSWORD.")
+    return mode, {
+        "address": address,
+        "user": user,
+        "port": port,
+        "ssh_key": ssh_key,
+        "ssh_password": ssh_password,
+    }
+
+
 def load_settings():
     password = require_env("WIFI_PASSWORD")
     if password == "change-me-now" or len(password) < 8 or len(password) > 63:
@@ -80,12 +128,20 @@ def load_settings():
     sni = env("REALITY_SNI", "www.microsoft.com")
     if not sni or any(ch in sni for ch in " /\\") or "." not in sni:
         fail("REALITY_SNI must be a hostname, such as www.microsoft.com.")
-    host_id = int(env("BITLAUNCH_HOST_ID", "4") or "4")
     nord_target = env("NORDVPN_CONNECT")
     if any(ord(ch) < 32 for ch in nord_target):
         fail("NORDVPN_CONNECT must be a single line.")
     if nord_target and not all(ch.isalnum() or ch in " _-" for ch in nord_target):
         fail("NORDVPN_CONNECT must be a country or server name, such as Netherlands or uk715.")
+    vps_mode, external = load_vps_mode()
+    if vps_mode == "external":
+        # No BitLaunch account is used; the values below are unused in this mode.
+        host_id = int(env("BITLAUNCH_HOST_ID", "4") or "4")
+        token = region_query = ""
+    else:
+        host_id = int(env("BITLAUNCH_HOST_ID", "4") or "4")
+        token = require_env("BITLAUNCH_TOKEN")
+        region_query = require_env("BITLAUNCH_REGION")
     vm_tunnel = env_enabled("VM_NEED_TUNNEL", False)
     vm_nord_target = env("VM_NORDVPN_CONNECT")
     if any(ord(ch) < 32 for ch in vm_nord_target):
@@ -97,8 +153,10 @@ def load_settings():
     if vm_tunnel and not nord_token:
         fail("VM_NEED_TUNNEL needs NORDVPN_TOKEN in .env.")
     return {
-        "token": require_env("BITLAUNCH_TOKEN"),
-        "region_query": require_env("BITLAUNCH_REGION"),
+        "vps_mode": vps_mode,
+        "external": external,
+        "token": token,
+        "region_query": region_query,
         "host_id": host_id,
         "size_query": env("BITLAUNCH_SIZE"),
         "server_name": env("BITLAUNCH_SERVER_NAME", "phone-gateway"),
@@ -873,12 +931,21 @@ def wait_until_ready(token, server_id):
     fail("The VPS did not receive an address within 10 minutes.")
 
 
-def ssh_args(address, remote, key):
+def ssh_args(address, remote, key, settings=None):
     args = ["ssh"]
-    if key:
-        args += ["-i", str(STATE_DIR / "id_ed25519"), "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes"]
+    external = (settings or {}).get("external")
+    if external:
+        user, port = external["user"], external["port"]
+        if external["ssh_key"]:
+            args += ["-i", external["ssh_key"], "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes"]
+        else:
+            args += ["-o", "PreferredAuthentications=password", "-o", "PubkeyAuthentication=no"]
     else:
-        args += ["-o", "PreferredAuthentications=password", "-o", "PubkeyAuthentication=no"]
+        user, port = "root", 22
+        if key:
+            args += ["-i", str(STATE_DIR / "id_ed25519"), "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes"]
+        else:
+            args += ["-o", "PreferredAuthentications=password", "-o", "PubkeyAuthentication=no"]
     args += [
         "-o",
         "StrictHostKeyChecking=accept-new",
@@ -886,9 +953,10 @@ def ssh_args(address, remote, key):
         f"UserKnownHostsFile={STATE_DIR / 'known_hosts'}",
         "-o",
         "ConnectTimeout=15",
-        f"root@{address}",
-        remote,
     ]
+    if port != 22:
+        args += ["-p", str(port)]
+    args += [f"{user}@{address}", remote]
     return args
 
 
@@ -901,6 +969,14 @@ def password_env(password):
     env["SSH_ASKPASS_REQUIRE"] = "force"
     env["DISPLAY"] = "none"
     return env
+
+
+def external_ssh_credentials(settings, state):
+    """Password to fall back to in external mode, or '' to use the key only."""
+    external = settings["external"]
+    if external["ssh_key"]:
+        return ""
+    return external["ssh_password"]
 
 
 def run_ssh(args, timeout, input_text=None, env=None):
@@ -953,26 +1029,37 @@ def forget_host_key(address):
     say(f"Removed the old host key for {address}. This address belongs to a rebuilt VPS.")
 
 
-def ssh_once(address, remote, state, timeout, input_text, marker):
+def ssh_once(address, remote, state, timeout, input_text, marker, settings=None):
+    fallback_password = ""
+    if settings and settings["vps_mode"] == "external":
+        fallback_password = external_ssh_credentials(settings, state)
+        if fallback_password:
+            return run_ssh(
+                ssh_args(address, remote, False, settings),
+                timeout,
+                input_text,
+                password_env(fallback_password),
+            )
+        return run_ssh(ssh_args(address, remote, True, settings), timeout, input_text)
     if not state.get("use_password"):
-        completed = run_ssh(ssh_args(address, remote, True), timeout, input_text)
+        completed = run_ssh(ssh_args(address, remote, True, settings), timeout, input_text)
         if ssh_ok(completed, marker) or not ssh_auth_failed(completed) or not state.get("password"):
             return completed
         state["use_password"] = True
         say("The VPS rejected the saved SSH key. Trying the server password.")
     return run_ssh(
-        ssh_args(address, remote, False),
+        ssh_args(address, remote, False, settings),
         timeout,
         input_text,
         password_env(state["password"]),
     )
 
 
-def ssh_command(address, remote, state, timeout=40, input_text=None, marker=""):
-    completed = ssh_once(address, remote, state, timeout, input_text, marker)
+def ssh_command(address, remote, state, timeout=40, input_text=None, marker="", settings=None):
+    completed = ssh_once(address, remote, state, timeout, input_text, marker, settings)
     if host_key_changed(completed):
         forget_host_key(address)
-        completed = ssh_once(address, remote, state, timeout, input_text, marker)
+        completed = ssh_once(address, remote, state, timeout, input_text, marker, settings)
     return completed
 
 
@@ -993,14 +1080,16 @@ def tunnel_is_serving(address, sni):
     return sni.encode() in certificate
 
 
-def wait_until_ssh(address, sni, state, seconds, accept_tunnel):
+def wait_until_ssh(address, sni, state, seconds, accept_tunnel, settings=None):
     say(f"Waiting until {address} is usable. The tunnel can be ready before an SSH login succeeds.")
     deadline = time.time() + seconds
     while time.time() < deadline:
         if accept_tunnel and tunnel_is_serving(address, sni):
             say(f"{address} is serving the tunnel.")
             return "tunnel"
-        completed = ssh_command(address, "echo gateway-ssh-ok", state, timeout=25, marker="gateway-ssh-ok")
+        completed = ssh_command(
+            address, "echo gateway-ssh-ok", state, timeout=25, marker="gateway-ssh-ok", settings=settings
+        )
         if ssh_ok(completed, "gateway-ssh-ok"):
             say(f"SSH to {address} is ready.")
             return "ssh"
@@ -1009,13 +1098,14 @@ def wait_until_ssh(address, sni, state, seconds, accept_tunnel):
     return ""
 
 
-def remote_singbox_version(address, state):
+def remote_singbox_version(address, state, settings=None):
     completed = ssh_command(
         address,
         "pid=$(systemctl show -p MainPID --value sing-box); "
         "test -n \"$pid\" && test \"$pid\" != 0 && /proc/$pid/exe version",
         state,
         timeout=25,
+        settings=settings,
     )
     if completed is None or completed.returncode != 0:
         return ""
@@ -1025,27 +1115,29 @@ def remote_singbox_version(address, state):
     return ""
 
 
-def singbox_current(address, state):
-    return SING_BOX_VERSION in remote_singbox_version(address, state)
+def singbox_current(address, state, settings=None):
+    return SING_BOX_VERSION in remote_singbox_version(address, state, settings)
 
 
-def setup_log(address, state):
-    completed = ssh_command(address, "tail -n 20 /var/log/gateway-init.log 2>/dev/null || true", state, timeout=25)
+def setup_log(address, state, settings=None):
+    completed = ssh_command(
+        address, "tail -n 20 /var/log/gateway-init.log 2>/dev/null || true", state, timeout=25, settings=settings
+    )
     if completed is None:
         return ""
     return completed.stdout or ""
 
 
-def wait_until_tunnel(address, state, seconds):
+def wait_until_tunnel(address, state, seconds, settings=None):
     say(f"Waiting until the tunnel service is running on {address}.")
     deadline = time.time() + seconds
     last = ""
     while time.time() < deadline:
-        version = remote_singbox_version(address, state)
+        version = remote_singbox_version(address, state, settings)
         if SING_BOX_VERSION in version:
             say(f"Tunnel service is active on {address} ({version}).")
             return True
-        log = setup_log(address, state).strip().splitlines()
+        log = setup_log(address, state, settings).strip().splitlines()
         summary = log[-1] if log else "setup has not written a log yet"
         if summary != last:
             say(f"VPS setup: {summary}")
@@ -1054,9 +1146,9 @@ def wait_until_tunnel(address, state, seconds):
     return False
 
 
-def push_over_ssh(address, script, state):
+def push_over_ssh(address, script, state, settings=None):
     say(f"Configuring {address} over SSH.")
-    completed = ssh_command(address, "sh -s", state, timeout=900, input_text=script)
+    completed = ssh_command(address, "sh -s", state, timeout=900, input_text=script, settings=settings)
     if not ssh_ok(completed, ""):
         fail(f"SSH setup failed on {address}.\n{ssh_reason(completed)}")
     say("SSH setup finished.")
@@ -1163,29 +1255,29 @@ def require_tunnel(address, script, state, settings, created):
         "oxylabs": "The VPS sends phone traffic through Oxylabs and does not connect to NordVPN.",
         "direct": "The VPS opens the tunnel without NordVPN or Oxylabs.",
     }
-    mode = wait_until_ssh(address, settings["sni"], state, 600, False)
+    mode = wait_until_ssh(address, settings["sni"], state, 600, False, settings)
     if mode != "ssh":
         fail(
             f"{address} did not accept SSH within 10 minutes, and it is not serving the tunnel yet. "
             "The same server is reused when this starts again."
         )
     say(notes[settings["vps_exit"]])
-    if state.get("deployed") == current and singbox_current(address, state):
-        say(f"Tunnel on {address} is already running ({remote_singbox_version(address, state)}).")
+    if state.get("deployed") == current and singbox_current(address, state, settings):
+        say(f"Tunnel on {address} is already running ({remote_singbox_version(address, state, settings)}).")
         return
-    if created:
+    if created and settings["vps_mode"] != "external":
         say("The server accepted SSH. Waiting for its first-boot setup to install the tunnel.")
         deadline = time.time() + 180
         while time.time() < deadline:
-            version = remote_singbox_version(address, state)
+            version = remote_singbox_version(address, state, settings)
             if SING_BOX_VERSION in version:
                 say(f"Tunnel service is active on {address} ({version}).")
                 state["deployed"] = current
                 save_state(state)
                 return
-            if "gateway init start" in setup_log(address, state):
+            if "gateway init start" in setup_log(address, state, settings):
                 say("First-boot setup is running.")
-                if not wait_until_tunnel(address, state, 900):
+                if not wait_until_tunnel(address, state, 900, settings):
                     fail(
                         f"First-boot setup did not leave sing-box running on {address}. "
                         "Check /var/log/gateway-init.log on the VPS."
@@ -1196,9 +1288,11 @@ def require_tunnel(address, script, state, settings, created):
             time.sleep(10)
         say("First-boot setup did not start. Sending the setup over SSH.")
     else:
+        if settings["vps_mode"] == "external":
+            say("External VPS: no first-boot script was run, so setup is sent over SSH.")
         say("Sending the tunnel setup over SSH.")
-    push_over_ssh(address, script, state)
-    if not wait_until_tunnel(address, state, 900):
+    push_over_ssh(address, script, state, settings)
+    if not wait_until_tunnel(address, state, 900, settings):
         fail(f"Setup ran, but sing-box is not active on {address}. Check /var/log/gateway-init.log on the VPS.")
     state["deployed"] = current
     save_state(state)
@@ -1261,7 +1355,8 @@ def connect_vm_nordvpn(settings):
     target = settings["vm_nord_target"]
     if not target:
         fail("Set VM_NORDVPN_CONNECT in .env. BitLaunch is reached through NordVPN.")
-    say(f"Connecting the VM to NordVPN ({target}) for BitLaunch. Wi-Fi stays down until this disconnects.")
+    reason = "BitLaunch" if settings["vps_mode"] == "bitlaunch" else "the external VPS"
+    say(f"Connecting the VM to NordVPN ({target}) for {reason}. Wi-Fi stays down until this disconnects.")
     restore_vm_nord_reachability()
     started = host_shell(["systemctl", "enable", "--now", "nordvpnd"], timeout=60)
     if started is None or started.returncode != 0:
@@ -1333,7 +1428,24 @@ def exit_script(settings, state):
     )
 
 
+def adopt_external_vps(settings, state):
+    """Adopt a user-supplied VPS: no BitLaunch call, only record its address."""
+    external = settings["external"]
+    say(f"s2: using the supplied VPS {external['address']} (external mode). No server is created.")
+    # A stale BitLaunch id must never be destroyed later; this VPS is the user's.
+    if state.get("server_id") or state.get("address") != external["address"]:
+        state["server_id"] = ""
+        state["fresh_server"] = True
+    state["address"] = external["address"]
+    state["region_name"] = settings["region_query"] or state.get("region_name") or external["address"]
+    save_state(state)
+    say(f"s2: VPS {external['address']} adopted. s3 will configure it over SSH.")
+    return external["address"]
+
+
 def acquire_vps(settings, state):
+    if settings["vps_mode"] == "external":
+        return adopt_external_vps(settings, state)
     say("s2: creating the VPS and waiting until it is up.")
     token = settings["token"]
     script = exit_script(settings, state)
@@ -1379,6 +1491,15 @@ def configure_vps(settings, state):
 def destroy_vps():
     settings = load_settings()
     state = load_state()
+    if settings["vps_mode"] == "external":
+        # The user created and owns this VPS. Never try to destroy it.
+        state["server_id"] = ""
+        state["address"] = ""
+        state["deployed"] = ""
+        state["fresh_server"] = False
+        save_state(state)
+        say("External VPS mode: the VPS was not destroyed. It belongs to you; remove it in your provider if needed.")
+        return
     token = settings["token"]
     server_id = str(state.get("server_id") or "")
     if not server_id:
@@ -1778,8 +1899,12 @@ def main():
         say("s1: the VM is ready for tunneling.")
     nord_held = False
     data_plane = False
+    # BitLaunch needs the VM inside NordVPN to reach its API. A user-supplied
+    # VPS needs it only when VM_NEED_TUNNEL=true (VM_NEED_TUNNEL is then also
+    # honoured for s0/s2/s3 in init.sh). Tunnel data plane is unaffected.
+    need_vm_nord = settings["vps_mode"] == "bitlaunch" or settings["vm_tunnel"]
     try:
-        if begin <= step_index("s3"):
+        if need_vm_nord and begin <= step_index("s3"):
             connect_vm_nordvpn(settings)
             nord_held = True
         if begin <= step_index("s2"):
@@ -1788,7 +1913,8 @@ def main():
             saved_address(state)
         if begin <= step_index("s3"):
             configure_vps(settings, state)
-        disconnect_vm_nordvpn()
+        if need_vm_nord:
+            disconnect_vm_nordvpn()
         nord_held = False
         address = saved_address(state)
         say("s4: NordVPN is disconnected. Starting the tunnel.")
@@ -1803,7 +1929,7 @@ def main():
         install_firewall(interface)
         hostapd_config = write_hostapd(interface, settings)
         dnsmasq_config = write_dnsmasq(interface, settings["dns"])
-        region = state.get("region_name") or state.get("region_id") or settings["region_query"]
+        region = state.get("region_name") or state.get("region_id") or settings["region_query"] or address
         summary = "\n".join(
             [
                 "",

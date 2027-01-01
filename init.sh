@@ -23,7 +23,7 @@ ENV_FILE=$ROOT/.env
 
 usage() {
   cat <<'EOF'
-Usage: ./init.sh [step] [-d]
+Usage: ./init.sh [step] [-d] [--vps-ip IP ...]
 
   s0               Clear earlier gateway state, restore DNS, install NordVPN, log in, then continue.
   s1               Prepare the VM, then continue through GO.
@@ -36,8 +36,22 @@ Usage: ./init.sh [step] [-d]
   s-stop-vm        Stop the gateway container, destroy the VPS, disconnect NordVPN.
   s-destroy-vps    Destroy the VPS, run docker compose down, disconnect NordVPN.
 
-s-cleanup does not destroy the BitLaunch VPS and does not change .env.
-s0 runs s-cleanup before logging in.
+  s-cleanup does not destroy the BitLaunch VPS and does not change .env.
+  s0 runs s-cleanup before logging in.
+
+External VPS (you created it yourself, e.g. DigitalOcean / Hetzner):
+  ./init.sh s2 --vps-ip 203.0.113.10 --vps-password 'secret' -d
+  ./init.sh s2 --vps-ip 203.0.113.10 --vps-key /home/user/id_ed25519 -d
+
+  --vps-ip IP        IPv4 address of the ready VPS. No BitLaunch API is used.
+  --vps-user USER    SSH user (default root).
+  --vps-port PORT    SSH port (default 22).
+  --vps-key PATH     Private key on this VM, or
+  --vps-password PW  SSH password. Exactly one of the two is needed.
+  Flags may appear in any order, with or without '='. They are saved to .env
+  (VPS_MODE=external, VPS_IP, VPS_SSH_*), so later steps and restarts keep
+  using the same VPS. Remove VPS_IP from .env to go back to BitLaunch.
+  s-stop-vm / s-destroy-vps never destroy an external VPS.
 
 No argument starts at s0. A numbered step runs from there through s6.
 -d starts the gateway in the background and returns, so the terminal can close.
@@ -47,20 +61,62 @@ EOF
 
 step=""
 detach=0
-for arg in "$@"; do
+vps_ip="" vps_user="" vps_port="" vps_key="" vps_password=""
+# Parse flags in any order. --flag value and --flag=value both work.
+args=("$@")
+i=0
+while [ "$i" -lt "${#args[@]}" ]; do
+  arg=${args[$i]}
   case "$arg" in
     -h|--help|help) usage; exit 0 ;;
     -d|--detach) detach=1 ;;
+    --vps-ip|--vps-user|--vps-port|--vps-key|--vps-password)
+      if [ $((i + 1)) -ge "${#args[@]}" ]; then
+        echo "$arg needs a value." >&2
+        exit 1
+      fi
+      i=$((i + 1))
+      value=${args[$i]}
+      ;;
+    --vps-ip=*) value=${arg#--vps-ip=} ;;
+    --vps-user=*) value=${arg#--vps-user=} ;;
+    --vps-port=*) value=${arg#--vps-port=} ;;
+    --vps-key=*) value=${arg#--vps-key=} ;;
+    --vps-password=*) value=${arg#--vps-password=} ;;
     *)
       if [ -n "$step" ]; then
         usage >&2
         exit 1
       fi
       step=$arg
+      i=$((i + 1))
+      continue
       ;;
   esac
+  case "$arg" in
+    --vps-ip|--vps-ip=*) vps_ip=$value ;;
+    --vps-user|--vps-user=*) vps_user=$value ;;
+    --vps-port|--vps-port=*) vps_port=$value ;;
+    --vps-key|--vps-key=*) vps_key=$value ;;
+    --vps-password|--vps-password=*) vps_password=$value ;;
+  esac
+  i=$((i + 1))
 done
 step=${step:-s0}
+if [ -n "$vps_ip" ] || [ -n "$vps_user" ] || [ -n "$vps_port" ] || [ -n "$vps_key" ] || [ -n "$vps_password" ]; then
+  if [ -z "$vps_ip" ]; then
+    echo "--vps-ip is required with the other --vps-* flags." >&2
+    exit 1
+  fi
+  if [ -n "$vps_key" ] && [ -n "$vps_password" ]; then
+    echo "Use --vps-key or --vps-password, not both." >&2
+    exit 1
+  fi
+  if [ -z "$vps_key" ] && [ -z "$vps_password" ]; then
+    echo "--vps-ip needs --vps-key or --vps-password." >&2
+    exit 1
+  fi
+fi
 
 if [ "$(id -u)" -ne 0 ]; then
   exec sudo -- "$0" "$@"
@@ -324,8 +380,39 @@ if [ ! -f "$ENV_FILE" ]; then
   exit 1
 fi
 
+# Persist --vps-* flags so s3-s6 and restarts keep using the same VPS.
+# Passwords go to the (chmod 600) .env only, never to the command log.
+set_env() {
+  local key=$1 value=$2
+  if grep -qE "^${key}=" "$ENV_FILE" 2>/dev/null; then
+    sed -i "s|^${key}=.*|${key}=${value}|" "$ENV_FILE"
+  else
+    printf '%s=%s\n' "$key" "$value" >> "$ENV_FILE"
+  fi
+  chmod 600 "$ENV_FILE" 2>/dev/null || true
+}
+if [ -n "$vps_ip" ]; then
+  set_env VPS_MODE external
+  set_env VPS_IP "$vps_ip"
+  [ -n "$vps_user" ] && set_env VPS_SSH_USER "$vps_user"
+  [ -n "$vps_port" ] && set_env VPS_SSH_PORT "$vps_port"
+  [ -n "$vps_key" ] && set_env VPS_SSH_KEY "$vps_key"
+  [ -n "$vps_password" ] && set_env VPS_SSH_PASSWORD "$vps_password"
+fi
+# An external VPS may already be in .env from an earlier run.
+external_mode=0
+[ -n "$(read_env VPS_IP)" ] && external_mode=1
+
+# BitLaunch is only required when creating servers through its API.
 missing=""
-for key in BITLAUNCH_TOKEN BITLAUNCH_REGION WIFI_PASSWORD NORDVPN_TOKEN; do
+if [ "$external_mode" -eq 0 ]; then
+  for key in BITLAUNCH_TOKEN BITLAUNCH_REGION; do
+    if [ -z "$(read_env "$key")" ]; then
+      missing="$missing $key"
+    fi
+  done
+fi
+for key in WIFI_PASSWORD NORDVPN_TOKEN; do
   if [ -z "$(read_env "$key")" ]; then
     missing="$missing $key"
   fi
@@ -359,6 +446,12 @@ compose_up() {
 case "$step" in
   s-stop-vm)
     docker compose stop
+    if [ "$external_mode" -eq 1 ]; then
+      # External VPS: nothing to destroy and no BitLaunch to reach.
+      run_destroy
+      docker compose down
+      exit 0
+    fi
     login_vm_nordvpn
     held=0
     release_nord() {
@@ -375,6 +468,12 @@ case "$step" in
     trap - EXIT
     ;;
   s-destroy-vps)
+    if [ "$external_mode" -eq 1 ]; then
+      # External VPS: never destroy it; only clear local state.
+      run_destroy
+      docker compose down
+      exit 0
+    fi
     login_vm_nordvpn
     held=0
     release_nord() {
@@ -396,13 +495,17 @@ case "$step" in
     exit "$status"
     ;;
   s0)
+    # s0 runs s-cleanup above, then continues from s1. The login is kept
+    # unconditional, as before (external VPS included).
     login_vm_nordvpn
     export GATEWAY_FROM=s1
     unset GATEWAY_STEP
     compose_up
     ;;
   s2|s3)
-    login_vm_nordvpn
+    if [ "$external_mode" -eq 0 ] || [ "$(read_env VM_NEED_TUNNEL)" = "true" ]; then
+      login_vm_nordvpn
+    fi
     export GATEWAY_FROM=$step
     unset GATEWAY_STEP
     compose_up
