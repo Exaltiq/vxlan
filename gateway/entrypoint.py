@@ -26,7 +26,10 @@ LAN_CIDR = "10.200.0.0/24"
 LAN_IP = "10.200.0.1"
 TABLE = "100"
 SING_BOX_VERSION = "1.14.6"
-TUNNEL_REVISION = "mux-h2-dns-udp"
+# No multiplex: h2mux shared one HTTP/2 connection across all phone traffic,
+# so a single drop killed every stream (Cursor's long-lived socket included).
+# Each app now gets its own VLESS connection, so failures stay local.
+TUNNEL_REVISION = "nomux-dns-udp"
 HOST_NAMES = {0: "DigitalOcean", 1: "Vultr", 2: "Linode", 4: "BitLaunch"}
 PENDING = {"", "launching", "pending", "provisioning", "creating", "new", "installing", "starting"}
 CHILDREN = []
@@ -509,7 +512,6 @@ def reality_server_config(state, sni, oxylabs=None):
                 "listen": "0.0.0.0",
                 "listen_port": 443,
                 "users": [{"uuid": state["uuid"]}],
-                "multiplex": {"enabled": True, "padding": True},
                 "tls": {
                     "enabled": True,
                     "server_name": sni,
@@ -524,6 +526,11 @@ def reality_server_config(state, sni, oxylabs=None):
         ],
         "outbounds": outbounds,
     }
+    # Cap the dial timeout: a dead/stale destination (e.g. a removed upstream
+    # IP) otherwise burns the 5s default on every retry before failing over.
+    # sing-box 1.14.6 names this connect_timeout on outbounds.
+    for outbound in config["outbounds"]:
+        outbound["connect_timeout"] = "3s"
     if route:
         config["route"] = route
     return config
@@ -568,13 +575,6 @@ def reality_client_config(state, sni, address, dns):
                 "server_port": 443,
                 "uuid": state["uuid"],
                 "connect_timeout": "8s",
-                "multiplex": {
-                    "enabled": True,
-                    "protocol": "h2mux",
-                    "max_connections": 4,
-                    "min_streams": 4,
-                    "padding": True,
-                },
                 "tls": {
                     "enabled": True,
                     "server_name": sni,
