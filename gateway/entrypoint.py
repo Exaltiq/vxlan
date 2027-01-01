@@ -837,6 +837,52 @@ echo "gateway init done"
     )
 
 
+def teardown_script():
+    """Reverse install_script() on the VPS. Idempotent; leaves the server itself."""
+    return r"""#!/bin/sh
+# Remove the gateway tunnel setup. Safe to run on a never-configured VPS.
+systemctl disable --now sing-box >/dev/null 2>&1 || true
+if command -v nordvpn >/dev/null 2>&1; then
+  nordvpn set autoconnect off >/dev/null 2>&1 || true
+  nordvpn disconnect >/dev/null 2>&1 || true
+fi
+# install_script installs NordVPN from Nord's repo when the VPS exit is
+# NordVPN. Remove the package and its repo so the server is clean again.
+if dpkg-query -W -f='${Status}' nordvpn 2>/dev/null | grep -q 'install ok installed'; then
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get remove -y nordvpn >/dev/null 2>&1 || true
+fi
+rm -f /etc/apt/sources.list.d/nordvpn.list /etc/apt/sources.list.d/nordvpn.sources
+rm -f /etc/apt/keyrings/nordvpn.gpg /usr/share/keyrings/nordvpn.gpg
+# The iptables/ufw ACCEPT rules for 22/443 that install_script adds are left
+# in place on purpose: deleting them could cut SSH off mid-teardown.
+if [ -s /etc/gateway-uplink ] && . /etc/gateway-uplink 2>/dev/null; then
+  if [ -n "${PUB_IP:-}" ]; then
+    while ip rule del from "$PUB_IP" lookup gatewayuplink 2>/dev/null; do
+      :
+    done
+    ip route flush table gatewayuplink 2>/dev/null || true
+  fi
+  sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null 2>&1 || true
+  sysctl -w net.ipv4.conf.default.rp_filter=0 >/dev/null 2>&1 || true
+  if [ -n "${PUB_IF:-}" ] && [ -e "/proc/sys/net/ipv4/conf/$PUB_IF/rp_filter" ]; then
+    sysctl -w "net.ipv4.conf.$PUB_IF.rp_filter=0" >/dev/null 2>&1 || true
+  fi
+fi
+systemctl disable --now gateway-uplink >/dev/null 2>&1 || true
+systemctl disable --now nordvpnd >/dev/null 2>&1 || true
+rm -f /etc/systemd/system/sing-box.service /etc/systemd/system/gateway-uplink.service
+rm -rf /etc/sing-box
+rm -f /usr/local/bin/sing-box /etc/gateway-uplink /usr/local/sbin/gateway-uplink-route
+rm -f /etc/sysctl.d/99-gateway-uplink.conf /var/log/gateway-init.log /var/lock/gateway-init.lock
+if [ -f /etc/iproute2/rt_tables ]; then
+  sed -i '/^183 gatewayuplink$/d' /etc/iproute2/rt_tables || true
+fi
+systemctl daemon-reload >/dev/null 2>&1 || true
+echo "gateway teardown done"
+"""
+
+
 def load_state():
     path = STATE_DIR / "state.json"
     if not path.exists():
@@ -1492,13 +1538,28 @@ def destroy_vps():
     settings = load_settings()
     state = load_state()
     if settings["vps_mode"] == "external":
-        # The user created and owns this VPS. Never try to destroy it.
+        # The user created and owns this VPS. Never destroy it, but remove
+        # the gateway setup so the next s2 starts from a clean server.
+        address = state.get("address") or settings["external"]["address"]
+        if address:
+            say(f"Removing the gateway setup from {address} over SSH.")
+            completed = ssh_command(
+                address, "sh -s", state, timeout=300, input_text=teardown_script(), settings=settings
+            )
+            if ssh_ok(completed, "gateway teardown done"):
+                say(f"Gateway setup removed from {address}.")
+            else:
+                say(
+                    f"Could not reach {address} to remove the gateway setup "
+                    f"({ssh_reason(completed)}). The VPS keeps sing-box/NordVPN until it is reachable again."
+                )
         state["server_id"] = ""
         state["address"] = ""
         state["deployed"] = ""
         state["fresh_server"] = False
+        state.pop("use_password", None)
         save_state(state)
-        say("External VPS mode: the VPS was not destroyed. It belongs to you; remove it in your provider if needed.")
+        say("External VPS mode: the VPS itself was not destroyed. It belongs to you.")
         return
     token = settings["token"]
     server_id = str(state.get("server_id") or "")
@@ -1527,6 +1588,7 @@ def destroy_vps():
     state["address"] = ""
     state["deployed"] = ""
     state["fresh_server"] = False
+    state.pop("use_password", None)
     save_state(state)
 
 

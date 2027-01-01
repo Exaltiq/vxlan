@@ -10,8 +10,10 @@
 #   s5  Prove the VM and VPS exchange packets. Continues through s6.
 #   s6  Say GO and keep the tunnel running.
 #   s-cleanup      Clear gateway state on the VM. Does not destroy the BitLaunch VPS.
-#   s-stop-vm      Stop the gateway, destroy the VPS, disconnect NordVPN.
-#   s-destroy-vps  Destroy the VPS and run docker compose down.
+#   s-stop-vm      Stop the gateway, destroy the VPS (or clean an external VPS
+#                  over SSH), disconnect NordVPN.
+#   s-destroy-vps  Destroy the VPS (or clean an external VPS over SSH) and
+#                  run docker compose down.
 #
 # With no argument, start at s0.
 #   -d  With s0 through s6, start the gateway in the background and return.
@@ -51,7 +53,9 @@ External VPS (you created it yourself, e.g. DigitalOcean / Hetzner):
   Flags may appear in any order, with or without '='. They are saved to .env
   (VPS_MODE=external, VPS_IP, VPS_SSH_*), so later steps and restarts keep
   using the same VPS. Remove VPS_IP from .env to go back to BitLaunch.
-  s-stop-vm / s-destroy-vps never destroy an external VPS.
+  s-stop-vm / s-destroy-vps remove the gateway setup from the VPS over SSH
+  (sing-box, NordVPN, gateway-uplink route) and clear local state, but never
+  destroy the VPS itself. The next ./init.sh s2 treats it as a fresh server.
 
 No argument starts at s0. A numbered step runs from there through s6.
 -d starts the gateway in the background and returns, so the terminal can close.
@@ -447,10 +451,13 @@ case "$step" in
   s-stop-vm)
     docker compose stop
     if [ "$external_mode" -eq 1 ]; then
-      # External VPS: nothing to destroy and no BitLaunch to reach.
+      # External VPS: remove the gateway setup over SSH; never destroy it.
+      set +e
       run_destroy
+      status=$?
+      set -e
       docker compose down
-      exit 0
+      exit "$status"
     fi
     login_vm_nordvpn
     held=0
@@ -469,10 +476,13 @@ case "$step" in
     ;;
   s-destroy-vps)
     if [ "$external_mode" -eq 1 ]; then
-      # External VPS: never destroy it; only clear local state.
+      # External VPS: remove the gateway setup over SSH; never destroy it.
+      set +e
       run_destroy
+      status=$?
+      set -e
       docker compose down
-      exit 0
+      exit "$status"
     fi
     login_vm_nordvpn
     held=0

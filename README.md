@@ -71,6 +71,8 @@ sudo ./init.sh s2 --vps-ip 203.0.113.10 --vps-key /home/user/id_ed25519 -d
 
 `--vps-user` (default `root`) and `--vps-port` (default `22`) are optional. The flags are saved to `.env` as `VPS_MODE=external`, `VPS_IP`, and `VPS_SSH_*`, so later steps and restarts keep using the same VPS; remove `VPS_IP` from `.env` to return to BitLaunch. In this mode `s2` only records the address and `s3` pushes the same sing-box setup over SSH. `BITLAUNCH_TOKEN` / `BITLAUNCH_REGION` are not required. `VM_NEED_TUNNEL=true` still makes the VM connect to NordVPN for `s2`/`s3`; leave it `false` and the VM goes straight to the VPS on its normal uplink. Requirements: SSH access to the VPS (password or key), `systemd`, and ports 22 and 443 open.
 
+`s-stop-vm` / `s-destroy-vps` never delete your VPS, but they do remove the gateway setup from it over SSH — sing-box (stopped, disabled, uninstalled), the NordVPN client and connection, the `gateway-uplink` route and `rp_filter` change, and the gateway config files — then clear the local gateway state. The next `s2` treats the server as fresh, exactly as with a newly created BitLaunch VPS.
+
 The first start spends BitLaunch balance and waits until the new server has an address. Later starts reuse `BITLAUNCH_SERVER_NAME`. Change that name when you want a second server. The tunnel keys live in the `gateway-state` volume; removing that volume makes an existing VPS unusable until it is rebuilt.
 
 When the log prints `GO`, join the printed Wi-Fi name from the phone and use `WIFI_PASSWORD`.
